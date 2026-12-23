@@ -1,0 +1,646 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/models/app_settings.dart';
+import '../../core/services/update_service.dart';
+import '../../core/state/app_providers.dart';
+import '../../core/storage/app_storage.dart';
+import '../../core/theme/app_theme.dart';
+import 'update_dialog.dart';
+
+class SettingsView extends ConsumerStatefulWidget {
+  const SettingsView({
+    super.key,
+    required this.onExportJson,
+    required this.onImportJson,
+  });
+
+  final VoidCallback onExportJson;
+  final VoidCallback onImportJson;
+
+  @override
+  ConsumerState<SettingsView> createState() => _SettingsViewState();
+}
+
+class _SettingsViewState extends ConsumerState<SettingsView> {
+  bool _checkingUpdate = false;
+
+  Future<void> _editUpdateRepo(String current) async {
+    final next = await showDialog<String>(
+      context: context,
+      builder: (_) => _EditRepoDialog(initialRepo: current),
+    );
+    if (next != null && next.isNotEmpty) {
+      await ref
+          .read(settingsProvider.notifier)
+          .updateSettings((s) => s.copyWith(updateRepo: next));
+    }
+  }
+
+  Future<void> _checkUpdates(String repo) async {
+    setState(() => _checkingUpdate = true);
+    final res = await UpdateService.checkForUpdates(repo);
+    if (!mounted) return;
+    setState(() => _checkingUpdate = false);
+
+    if (res.error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.error!)),
+      );
+      return;
+    }
+
+    if (res.hasUpdate && res.latest != null) {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => UpdateDialog(release: res.latest!),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '当前已是最新版本 (v${res.currentVersion})',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _addWatchedService(BuildContext context, WidgetRef ref) async {
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => const _AddWatchedServiceDialog(),
+    );
+    if (name != null && name.isNotEmpty) {
+      await ref.read(watchedServicesProvider.notifier).addService(name);
+    }
+  }
+
+  Future<void> _restorePresetCommands(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final added = await ref
+        .read(commandsProvider.notifier)
+        .importCommands(AppStorage.defaultPresetCommands());
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added > 0 ? '已补回 $added 条默认快捷指令模板' : '所有默认模板均已存在，无需恢复',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final settings = ref.watch(settingsProvider).value ?? const AppSettings();
+    final watchedServices = ref.watch(watchedServicesProvider).value ??
+        AppStorage.defaultWatchedServices;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+      children: [
+        Text(
+          '设置',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.3,
+            color: p.textPrimary,
+          ),
+        ),
+        Text(
+          '管理外观主题、系统状态栏、监控刷新策略与本地数据备份',
+          style: TextStyle(fontSize: 12, color: p.textMuted),
+        ),
+        const SizedBox(height: 16),
+
+        // 1. 外观与主题
+        _SettingsSection(
+          title: '外观',
+          children: [
+            _SettingsRow(
+              title: '主题模式',
+              subtitle: '选择浅色、深色或跟随系统自动切换',
+              trailing: _InlineOptionPills<ThemeMode>(
+                value: settings.themeMode,
+                options: const [
+                  (ThemeMode.system, '跟随系统'),
+                  (ThemeMode.light, '浅色'),
+                  (ThemeMode.dark, '深色'),
+                ],
+                onChanged: (mode) => ref
+                    .read(settingsProvider.notifier)
+                    .updateSettings((s) => s.copyWith(themeMode: mode)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 2. macOS 菜单栏状态展示
+        if (Platform.isMacOS) ...[
+          _SettingsSection(
+            title: 'macOS 顶部状态栏',
+            children: [
+              _SettingsRow(
+                title: '在系统状态栏常驻展示',
+                subtitle: '在 macOS 顶部菜单栏显示实时节点状态与快捷菜单',
+                trailing: SizedBox(
+                  height: 28,
+                  child: FittedBox(
+                    child: Switch(
+                      value: settings.enableMenuBar,
+                      onChanged: (v) => ref
+                          .read(settingsProvider.notifier)
+                          .updateSettings((s) => s.copyWith(enableMenuBar: v)),
+                    ),
+                  ),
+                ),
+              ),
+              if (settings.enableMenuBar) ...[
+                Divider(height: 1, color: p.border),
+                _SettingsRow(
+                  title: '状态栏显示内容',
+                  subtitle: '选择状态栏图标右侧展示的实时摘要',
+                  trailing: _InlineOptionPills<StatusBarDisplayMode>(
+                    value: settings.statusBarMode,
+                    options: const [
+                      (StatusBarDisplayMode.iconOnly, '仅图标'),
+                      (StatusBarDisplayMode.onlineCount, '在线数'),
+                      (StatusBarDisplayMode.primaryStats, 'CPU/内存'),
+                    ],
+                    onChanged: (mode) => ref
+                        .read(settingsProvider.notifier)
+                        .updateSettings((s) => s.copyWith(statusBarMode: mode)),
+                  ),
+                ),
+                Divider(height: 1, color: p.border),
+                _SettingsRow(
+                  title: '关闭窗口时隐藏到状态栏',
+                  subtitle: '点击左上角红色关闭按钮时不退出应用，可从状态栏随时唤出',
+                  trailing: SizedBox(
+                    height: 28,
+                    child: FittedBox(
+                      child: Switch(
+                        value: settings.closeToMenuBar,
+                        onChanged: (v) => ref
+                            .read(settingsProvider.notifier)
+                            .updateSettings(
+                              (s) => s.copyWith(closeToMenuBar: v),
+                            ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 14),
+        ],
+
+        // 3. 监控与刷新
+        _SettingsSection(
+          title: '监控与连接',
+          children: [
+            _SettingsRow(
+              title: '全局定时刷新',
+              subtitle: '定时在后台轮询刷新全部节点状态并同步到状态栏',
+              trailing: _InlineOptionPills<int>(
+                value: settings.autoRefreshSeconds,
+                options: const [
+                  (0, '关闭'),
+                  (15, '15s'),
+                  (30, '30s'),
+                  (60, '60s'),
+                ],
+                onChanged: (sec) => ref
+                    .read(settingsProvider.notifier)
+                    .updateSettings((s) => s.copyWith(autoRefreshSeconds: sec)),
+              ),
+            ),
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: 'SSH 连接超时',
+              subtitle: '单次 SSH 握手等待的最长时间',
+              trailing: _InlineOptionPills<int>(
+                value: settings.sshTimeoutSeconds,
+                options: const [
+                  (5, '5s'),
+                  (10, '10s'),
+                  (20, '20s'),
+                ],
+                onChanged: (sec) => ref
+                    .read(settingsProvider.notifier)
+                    .updateSettings((s) => s.copyWith(sshTimeoutSeconds: sec)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 4. 默认关注的 Systemd 服务
+        _SettingsSection(
+          title: '默认探测服务 (Systemd)',
+          trailingAction: TextButton.icon(
+            onPressed: () => _addWatchedService(context, ref),
+            style: TextButton.styleFrom(
+              foregroundColor: p.accent,
+              minimumSize: const Size(0, 26),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            icon: const Icon(Icons.add, size: 14),
+            label: const Text('添加服务', style: TextStyle(fontSize: 12)),
+          ),
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final svc in watchedServices)
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(9, 4, 5, 4),
+                      decoration: BoxDecoration(
+                        color: p.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: p.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            svc,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 11.5,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          InkWell(
+                            onTap: () => ref
+                                .read(watchedServicesProvider.notifier)
+                                .removeService(svc),
+                            child: Icon(
+                              Icons.close,
+                              size: 13,
+                              color: p.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 5. 数据与配置备份
+        _SettingsSection(
+          title: '数据与备份',
+          children: [
+            _SettingsRow(
+              title: '备份主机与自定义指令',
+              subtitle: '导出为 JSON 文件，自动剔除敏感密码与私钥内容',
+              trailing: OutlinedButton.icon(
+                onPressed: widget.onExportJson,
+                icon: const Icon(Icons.upload_outlined, size: 14),
+                label: const Text('导出 JSON'),
+              ),
+            ),
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: '从备份恢复配置',
+              subtitle: '导入主机列表与快捷指令（不会覆盖已有同名项）',
+              trailing: OutlinedButton.icon(
+                onPressed: widget.onImportJson,
+                icon: const Icon(Icons.download_outlined, size: 14),
+                label: const Text('导入 JSON'),
+              ),
+            ),
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: '补回内置默认快捷指令',
+              subtitle: '恢复博客 / Docker / 代理默认模板，保留你自己建的指令',
+              trailing: OutlinedButton(
+                onPressed: () => _restorePresetCommands(context, ref),
+                child: const Text('恢复默认模板'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 6. 应用更新与关于
+        _SettingsSection(
+          title: '更新与关于',
+          children: [
+            _SettingsRow(
+              title: 'GitHub 发布仓库',
+              subtitle: settings.updateRepo,
+              trailing: OutlinedButton(
+                onPressed: () => _editUpdateRepo(settings.updateRepo),
+                child: const Text('修改仓库'),
+              ),
+            ),
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: '启动时自动检查更新',
+              subtitle: '后台检测 GitHub Releases 新版本，不打断使用',
+              trailing: SizedBox(
+                height: 28,
+                child: FittedBox(
+                  child: Switch(
+                    value: settings.autoCheckUpdates,
+                    onChanged: (v) => ref
+                        .read(settingsProvider.notifier)
+                        .updateSettings((s) => s.copyWith(autoCheckUpdates: v)),
+                  ),
+                ),
+              ),
+            ),
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: 'VPS Pilot v${UpdateService.currentVersion}',
+              subtitle: '纯 SSH 无 Agent 跨平台 VPS 管理与快捷指令控制台',
+              trailing: FilledButton.icon(
+                onPressed: _checkingUpdate
+                    ? null
+                    : () => _checkUpdates(settings.updateRepo),
+                icon: _checkingUpdate
+                    ? const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.system_update_alt, size: 14),
+                label: Text(_checkingUpdate ? '检查中...' : '检查更新'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _SettingsSection extends StatelessWidget {
+  const _SettingsSection({
+    required this.title,
+    required this.children,
+    this.trailingAction,
+  });
+
+  final String title;
+  final List<Widget> children;
+  final Widget? trailingAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: 6),
+          child: Row(
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: p.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              if (trailingAction != null) trailingAction!,
+            ],
+          ),
+        ),
+        Container(
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: p.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: children,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SettingsRow extends StatelessWidget {
+  const _SettingsRow({
+    required this.title,
+    required this.subtitle,
+    required this.trailing,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          trailing,
+        ],
+      ),
+    );
+  }
+}
+
+class _InlineOptionPills<T> extends StatelessWidget {
+  const _InlineOptionPills({
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
+
+  final T value;
+  final List<(T, String)> options;
+  final ValueChanged<T> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: p.surfaceSubtle,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (optVal, label) in options)
+            InkWell(
+              borderRadius: BorderRadius.circular(5),
+              onTap: () => onChanged(optVal),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: optVal == value ? p.surface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(5),
+                  boxShadow: optVal == value
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.05),
+                            blurRadius: 2,
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight:
+                        optVal == value ? FontWeight.w600 : FontWeight.w400,
+                    color: optVal == value ? p.textPrimary : p.textMuted,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EditRepoDialog extends StatefulWidget {
+  const _EditRepoDialog({required this.initialRepo});
+
+  final String initialRepo;
+
+  @override
+  State<_EditRepoDialog> createState() => _EditRepoDialogState();
+}
+
+class _EditRepoDialogState extends State<_EditRepoDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialRepo);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('配置 GitHub 更新仓库'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: '仓库地址 (owner/repo)',
+          hintText: '例如：xujiuran/vps-pilot',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AddWatchedServiceDialog extends StatefulWidget {
+  const _AddWatchedServiceDialog();
+
+  @override
+  State<_AddWatchedServiceDialog> createState() =>
+      _AddWatchedServiceDialogState();
+}
+
+class _AddWatchedServiceDialogState extends State<_AddWatchedServiceDialog> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('添加默认探测服务'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: 'Systemd 服务名',
+          hintText: '例如：sing-box / cloudflared / caddy',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+          child: const Text('添加'),
+        ),
+      ],
+    );
+  }
+}

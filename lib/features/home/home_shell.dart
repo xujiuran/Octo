@@ -1,0 +1,2559 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/models/app_settings.dart';
+import '../../core/models/quick_command.dart';
+import '../../core/models/server_metrics.dart';
+import '../../core/models/vps_host.dart';
+import '../../core/services/status_bar_bridge.dart';
+import '../../core/services/update_service.dart';
+import '../../core/state/app_providers.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ssh_config_parser.dart';
+import '../commands/command_editor_dialog.dart';
+import '../console/output_console_pane.dart';
+import '../dashboard/fleet_dashboard_view.dart';
+import '../hosts/host_editor_dialog.dart';
+import '../hosts/ssh_scan_dialog.dart';
+import '../services/docker_panel.dart';
+import '../services/systemd_panel.dart';
+import '../settings/settings_view.dart';
+import '../settings/update_dialog.dart';
+import '../terminal/terminal_page.dart';
+
+class _FocusSearchIntent extends Intent {
+  const _FocusSearchIntent();
+}
+
+enum _PrimarySection { dashboard, host, settings }
+
+class HomeShell extends ConsumerStatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  ConsumerState<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends ConsumerState<HomeShell> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
+
+  CommandCategory? _selectedCategory;
+  _PrimarySection _section = _PrimarySection.dashboard;
+  int _workspaceTab = 0; // 0: 全部指令, 1: Docker, 2: 代理与服务
+  int _mobileTab = 0;
+  bool _bottomConsoleOpen = false;
+  String _searchQuery = '';
+  String? _lastAutoRefreshedHostId;
+  Timer? _globalRefreshTimer;
+  int _activeRefreshInterval = 0;
+
+  bool get _isDesktop =>
+      Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+
+  bool _startupUpdateChecked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    StatusBarBridge.init(onRefreshRequested: _refreshAllHosts);
+  }
+
+  Future<void> _maybeSilentCheckUpdate(AppSettings settings) async {
+    if (_startupUpdateChecked || !settings.autoCheckUpdates) return;
+    _startupUpdateChecked = true;
+    final res = await UpdateService.checkForUpdates(settings.updateRepo);
+    if (!mounted || !res.hasUpdate || res.latest == null) return;
+    final latest = res.latest!;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 8),
+        content: Text('发现新版本 v${latest.version}'),
+        action: SnackBarAction(
+          label: '查看更新',
+          onPressed: () {
+            if (!mounted) return;
+            showDialog<void>(
+              context: context,
+              builder: (_) => UpdateDialog(release: latest),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _globalRefreshTimer?.cancel();
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  void _refreshAllHosts() {
+    final hosts = ref.read(hostsProvider).value ?? const <VpsHost>[];
+    final notifier = ref.read(metricsMapProvider.notifier);
+    for (final h in hosts) {
+      notifier.refreshHost(h);
+    }
+  }
+
+  void _syncGlobalRefreshTimer(int seconds) {
+    if (_activeRefreshInterval == seconds) return;
+    _activeRefreshInterval = seconds;
+    _globalRefreshTimer?.cancel();
+    if (seconds > 0) {
+      _globalRefreshTimer = Timer.periodic(Duration(seconds: seconds), (_) {
+        if (mounted) _refreshAllHosts();
+      });
+    }
+  }
+
+  void _syncMacMenuBar({
+    required AppSettings settings,
+    required List<VpsHost> hosts,
+    required Map<String, AsyncValue<ServerMetrics>> metricsMap,
+  }) {
+    if (!Platform.isMacOS) return;
+    var onlineCount = 0;
+    ServerMetrics? firstOnline;
+    final summaries = <StatusBarHostSummary>[];
+
+    for (final h in hosts) {
+      final m = metricsMap[h.id]?.value;
+      if (m != null) {
+        onlineCount++;
+        firstOnline ??= m;
+        final cpu = (m.cpuPercent * 100).toStringAsFixed(0);
+        final mem = (m.memPercent * 100).toStringAsFixed(0);
+        summaries.add(
+          StatusBarHostSummary(
+            name: h.name,
+            online: true,
+            detail: 'CPU $cpu% · 内存 $mem% · ${m.latencyMs}ms',
+          ),
+        );
+      } else {
+        summaries.add(
+          StatusBarHostSummary(
+            name: h.name,
+            online: false,
+            detail: metricsMap[h.id]?.hasError == true ? '连接失败' : '未探测',
+          ),
+        );
+      }
+    }
+
+    String title = '';
+    switch (settings.statusBarMode) {
+      case StatusBarDisplayMode.iconOnly:
+        title = '';
+      case StatusBarDisplayMode.onlineCount:
+        title = hosts.isEmpty ? '' : '$onlineCount/${hosts.length}';
+      case StatusBarDisplayMode.primaryStats:
+        if (firstOnline != null) {
+          final cpu = (firstOnline.cpuPercent * 100).toStringAsFixed(0);
+          final mem = (firstOnline.memPercent * 100).toStringAsFixed(0);
+          title = '$cpu% · $mem%';
+        } else {
+          title = hosts.isEmpty ? '' : '$onlineCount/${hosts.length}';
+        }
+    }
+
+    StatusBarBridge.update(
+      enabled: settings.enableMenuBar,
+      closeToMenuBar: settings.closeToMenuBar,
+      title: title,
+      hosts: summaries,
+    );
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  void _onHostSelected(VpsHost host) {
+    setState(() => _section = _PrimarySection.host);
+    ref.read(selectedHostIdProvider.notifier).select(host.id);
+    _autoRefreshHost(host);
+  }
+
+  void _autoRefreshHost(VpsHost host) {
+    if (_lastAutoRefreshedHostId == host.id) return;
+    _lastAutoRefreshedHostId = host.id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ref.read(metricsMapProvider.notifier).refreshHost(host);
+    });
+  }
+
+  Future<void> _openSshScanner() async {
+    final added = await showDialog<int>(
+      context: context,
+      builder: (_) => const SshScanDialog(),
+    );
+    if (added != null && added > 0) {
+      _showSnack('已通过扫描添加 $added 台 SSH 主机');
+    }
+  }
+
+  Future<void> _importJsonBundle() async {
+    final res = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    final path = res?.files.single.path;
+    if (path == null) return;
+    try {
+      final raw = await File(path).readAsString();
+      final bundle = SshConfigParser.importBundleJson(raw);
+      final hostAdded =
+          await ref.read(hostsProvider.notifier).importHosts(bundle.hosts);
+      final cmdAdded = await ref
+          .read(commandsProvider.notifier)
+          .importCommands(bundle.commands);
+      _showSnack('恢复完成：新增 $hostAdded 台主机，$cmdAdded 条快捷指令');
+    } catch (e) {
+      _showSnack('JSON 配置解析失败：$e');
+    }
+  }
+
+  Future<void> _exportJsonBundle() async {
+    final hosts = ref.read(hostsProvider).value ?? const <VpsHost>[];
+    final cmds = ref.read(commandsProvider).value ?? const <QuickCommand>[];
+    final jsonStr =
+        SshConfigParser.exportBundleJson(hosts: hosts, commands: cmds);
+
+    if (_isDesktop) {
+      final savePath = await FilePicker.saveFile(
+        dialogTitle: '备份 VPS Pilot 配置（不含私钥密码）',
+        fileName: 'vps-pilot-config.json',
+      );
+      if (savePath != null) {
+        await File(savePath).writeAsString(jsonStr);
+        _showSnack('配置已备份至 $savePath');
+        return;
+      }
+    }
+
+    await Clipboard.setData(ClipboardData(text: jsonStr));
+    _showSnack('配置 JSON 已复制到剪贴板（不含敏感密码与私钥）');
+  }
+
+  Map<String, String> _resolveInitialVars(VpsHost host, QuickCommand cmd) {
+    final vars = cmd.extractVariables();
+    final saved =
+        ref.read(paramMemoryProvider.notifier).getSaved(host.id, cmd.id);
+    return {
+      for (final v in vars) v.name: saved[v.name] ?? v.defaultValue,
+    };
+  }
+
+  Future<void> _triggerCommand(
+    VpsHost host,
+    QuickCommand cmd, {
+    bool forceEditParams = false,
+  }) async {
+    final vars = cmd.extractVariables();
+    final values = _resolveInitialVars(host, cmd);
+
+    final hasEmptyVar = vars.any((v) => (values[v.name] ?? '').trim().isEmpty);
+    if (forceEditParams || cmd.confirmBeforeRun || hasEmptyVar) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (_) => _RunConfirmDialog(
+          host: host,
+          command: cmd,
+          vars: vars,
+          values: values,
+        ),
+      );
+      if (confirmed != true) return;
+    }
+
+    final width = MediaQuery.of(context).size.width;
+    if (cmd.outputMode != CommandOutputMode.silent) {
+      if (width < 680) {
+        setState(() => _mobileTab = 2);
+      } else if (width < 1220) {
+        setState(() => _bottomConsoleOpen = true);
+      }
+    }
+
+    final entry = await ref.read(executionLogsProvider.notifier).runQuickCommand(
+          host: host,
+          command: cmd,
+          variables: values,
+        );
+
+    if (!mounted) return;
+    if (cmd.outputMode == CommandOutputMode.silent) {
+      _showSnack(
+        entry.exitCode == 0
+            ? '「${cmd.title}」执行成功'
+            : '「${cmd.title}」执行失败 (exit: ${entry.exitCode})',
+      );
+    }
+  }
+
+  void _handlePanelExecuted(double width) {
+    if (width < 680) {
+      setState(() => _mobileTab = 2);
+    } else if (width < 1220) {
+      setState(() => _bottomConsoleOpen = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final hostsAsync = ref.watch(hostsProvider);
+    final commandsAsync = ref.watch(commandsProvider);
+    final paramMemory = ref.watch(paramMemoryProvider).value ?? const {};
+    final selectedHostId = ref.watch(selectedHostIdProvider);
+    final metricsMap = ref.watch(metricsMapProvider);
+    final logs = ref.watch(executionLogsProvider);
+    final settings = ref.watch(settingsProvider).value ?? const AppSettings();
+
+    ref.listen<AsyncValue<List<VpsHost>>>(hostsProvider, (_, next) {
+      final list = next.value;
+      if (list != null && list.isNotEmpty && _lastAutoRefreshedHostId == null) {
+        final selectedId = ref.read(selectedHostIdProvider);
+        final target = list.firstWhere(
+          (h) => h.id == selectedId,
+          orElse: () => list.first,
+        );
+        _autoRefreshHost(target);
+      }
+    });
+
+    final hosts = hostsAsync.value ?? const <VpsHost>[];
+    final commands = commandsAsync.value ?? const <QuickCommand>[];
+
+    _syncGlobalRefreshTimer(settings.autoRefreshSeconds);
+    if (ref.watch(settingsProvider).hasValue) {
+      _maybeSilentCheckUpdate(settings);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _syncMacMenuBar(
+          settings: settings,
+          hosts: hosts,
+          metricsMap: metricsMap,
+        );
+      }
+    });
+
+    VpsHost? currentHost;
+    if (hosts.isNotEmpty) {
+      currentHost = hosts.firstWhere(
+        (h) => h.id == selectedHostId,
+        orElse: () => hosts.first,
+      );
+    }
+
+    final currentMetrics =
+        currentHost == null ? null : metricsMap[currentHost.id];
+    final dockerCount = currentMetrics?.value?.dockerRunning;
+
+    final hostScopedCommands = commands
+        .where(
+          (c) =>
+              c.hostId == null ||
+              currentHost == null ||
+              c.hostId == currentHost.id,
+        )
+        .toList();
+
+    final pinnedCommands =
+        hostScopedCommands.where((c) => c.pinned).take(4).toList();
+
+    final kw = _searchQuery.trim().toLowerCase();
+    final filteredCommands = hostScopedCommands.where((c) {
+      if (_selectedCategory != null && c.category != _selectedCategory) {
+        return false;
+      }
+      if (kw.isNotEmpty) {
+        final matchTitle = c.title.toLowerCase().contains(kw);
+        final matchCmd = c.command.toLowerCase().contains(kw);
+        final matchDesc = c.description.toLowerCase().contains(kw);
+        final matchCat = c.category.label.toLowerCase().contains(kw);
+        if (!matchTitle && !matchCmd && !matchDesc && !matchCat) {
+          return false;
+        }
+      }
+      return true;
+    }).toList()
+      ..sort((a, b) => (b.pinned ? 1 : 0).compareTo(a.pinned ? 1 : 0));
+
+    final width = MediaQuery.of(context).size.width;
+    final isMobile = width < 680;
+    final isUltraWide = width >= 1220;
+
+    final workspaceBody = _section == _PrimarySection.settings
+        ? SettingsView(
+            onExportJson: _exportJsonBundle,
+            onImportJson: _importJsonBundle,
+          )
+        : _section == _PrimarySection.dashboard
+            ? FleetDashboardView(
+                hosts: hosts,
+                onOpenHost: _onHostSelected,
+                onOpenTerminal: (h) => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => TerminalPage(host: h),
+                  ),
+                ),
+                onScanHost: _openSshScanner,
+                onAddHost: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => const HostEditorDialog(),
+                ),
+              )
+            : Column(
+      children: [
+        Expanded(
+          child: _workspaceTab == 0
+              ? _WorkbenchCommandsScroll(
+                  host: currentHost,
+                  metrics: currentMetrics,
+                  pinnedCommands: pinnedCommands,
+                  commands: filteredCommands,
+                  paramMemory: paramMemory,
+                  logs: logs,
+                  selectedCategory: _selectedCategory,
+                  dockerCount: dockerCount,
+                  searchController: _searchCtrl,
+                  searchFocus: _searchFocus,
+                  searchQuery: _searchQuery,
+                  onSearchChanged: (v) => setState(() => _searchQuery = v),
+                  onCategoryChanged: (c) =>
+                      setState(() => _selectedCategory = c),
+                  onTabChanged: (tab) {
+                    setState(() => _workspaceTab = tab);
+                    if (currentHost != null) {
+                      if (tab == 1 &&
+                          ref.read(dockerMapProvider)[currentHost.id] == null) {
+                        ref
+                            .read(dockerMapProvider.notifier)
+                            .refreshHost(currentHost);
+                      } else if (tab == 2 &&
+                          ref.read(servicesMapProvider)[currentHost.id] ==
+                              null) {
+                        ref
+                            .read(servicesMapProvider.notifier)
+                            .refreshHost(currentHost);
+                      }
+                    }
+                  },
+                  onRefreshMetrics: currentHost == null
+                      ? null
+                      : () => ref
+                          .read(metricsMapProvider.notifier)
+                          .refreshHost(currentHost!),
+                  onOpenTerminal: currentHost == null
+                      ? null
+                      : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => TerminalPage(host: currentHost!),
+                            ),
+                          ),
+                  onScanHost: _openSshScanner,
+                  onAddHost: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => const HostEditorDialog(),
+                  ),
+                  onAddCommand: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => const CommandEditorDialog(),
+                  ),
+                  onEditCommand: (cmd) => showDialog<void>(
+                    context: context,
+                    builder: (_) => CommandEditorDialog(existing: cmd),
+                  ),
+                  onDeleteCommand: (cmd) =>
+                      ref.read(commandsProvider.notifier).deleteCommand(cmd.id),
+                  onTogglePin: (cmd) =>
+                      ref.read(commandsProvider.notifier).togglePin(cmd.id),
+                  onRunCommand: (cmd, {bool forceEditParams = false}) {
+                    if (currentHost == null) {
+                      _showSnack('请先添加并选择一台 VPS 主机');
+                      return;
+                    }
+                    _triggerCommand(
+                      currentHost,
+                      cmd,
+                      forceEditParams: forceEditParams,
+                    );
+                  },
+                )
+              : Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 14, 18, 10),
+                      child: currentHost == null
+                          ? _EmptyHostBanner(
+                              onScan: _openSshScanner,
+                              onAdd: () => showDialog<void>(
+                                context: context,
+                                builder: (_) => const HostEditorDialog(),
+                              ),
+                            )
+                          : _OrbHostTelemetryCard(
+                              host: currentHost,
+                              metrics: currentMetrics,
+                              onRefresh: () => ref
+                                  .read(metricsMapProvider.notifier)
+                                  .refreshHost(currentHost!),
+                              onOpenTerminal: () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      TerminalPage(host: currentHost!),
+                                ),
+                              ),
+                            ),
+                    ),
+                    _WorkbenchTabStrip(
+                      activeTab: _workspaceTab,
+                      dockerCount: dockerCount,
+                      onTabChanged: (tab) {
+                        setState(() => _workspaceTab = tab);
+                        if (currentHost != null) {
+                          if (tab == 1 &&
+                              ref.read(dockerMapProvider)[currentHost.id] ==
+                                  null) {
+                            ref
+                                .read(dockerMapProvider.notifier)
+                                .refreshHost(currentHost);
+                          } else if (tab == 2 &&
+                              ref.read(servicesMapProvider)[currentHost.id] ==
+                                  null) {
+                            ref
+                                .read(servicesMapProvider.notifier)
+                                .refreshHost(currentHost);
+                          }
+                        }
+                      },
+                      onAddCommand: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => const CommandEditorDialog(),
+                      ),
+                    ),
+                    Expanded(
+                      child: _workspaceTab == 1
+                          ? DockerPanel(
+                              host: currentHost,
+                              onExecuted: (_) => _handlePanelExecuted(width),
+                            )
+                          : SystemdPanel(
+                              host: currentHost,
+                              onExecuted: (_) => _handlePanelExecuted(width),
+                            ),
+                    ),
+                  ],
+                ),
+        ),
+        if (!isMobile && !isUltraWide)
+          _BottomConsoleDock(
+            isOpen: _bottomConsoleOpen,
+            logs: logs,
+            onToggle: () =>
+                setState(() => _bottomConsoleOpen = !_bottomConsoleOpen),
+            onAbort: (id) =>
+                ref.read(executionLogsProvider.notifier).abort(id),
+            onClear: () => ref.read(executionLogsProvider.notifier).clear(),
+          ),
+      ],
+    );
+
+    return Shortcuts(
+      shortcuts: <ShortcutActivator, Intent>{
+        LogicalKeySet(
+          Platform.isMacOS
+              ? LogicalKeyboardKey.meta
+              : LogicalKeyboardKey.control,
+          LogicalKeyboardKey.keyK,
+        ): const _FocusSearchIntent(),
+      },
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          _FocusSearchIntent: CallbackAction<_FocusSearchIntent>(
+            onInvoke: (_) {
+              setState(() {
+                _section = _PrimarySection.host;
+                _workspaceTab = 0;
+              });
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                _searchFocus.requestFocus();
+              });
+              return null;
+            },
+          ),
+        },
+        child: Scaffold(
+          appBar: isMobile
+              ? AppBar(
+                  title: const Text('VPS Pilot'),
+                  actions: [
+                    TextButton.icon(
+                      onPressed: _openSshScanner,
+                      icon: const Icon(Icons.radar, size: 16),
+                      label: const Text('扫描 SSH'),
+                    ),
+                    PopupMenuButton<String>(
+                      icon: const Icon(Icons.more_vert, size: 20),
+                      onSelected: (v) {
+                        if (v == 'export_json') _exportJsonBundle();
+                        if (v == 'import_json') _importJsonBundle();
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'export_json',
+                          child: Text('备份配置 (JSON)'),
+                        ),
+                        PopupMenuItem(
+                          value: 'import_json',
+                          child: Text('恢复配置 (JSON)'),
+                        ),
+                      ],
+                    ),
+                  ],
+                )
+              : null,
+          body: isMobile
+              ? IndexedStack(
+                  index: _mobileTab,
+                  children: [
+                    workspaceBody,
+                    _OrbSidebar(
+                      hosts: hosts,
+                      selectedId: _section == _PrimarySection.host
+                          ? currentHost?.id
+                          : null,
+                      dashboardSelected: _section == _PrimarySection.dashboard,
+                      settingsSelected: _section == _PrimarySection.settings,
+                      metricsMap: metricsMap,
+                      embeddedMobile: true,
+                      onSelectDashboard: () {
+                        setState(() {
+                          _section = _PrimarySection.dashboard;
+                          _mobileTab = 0;
+                        });
+                      },
+                      onSelectSettings: () {
+                        setState(() {
+                          _section = _PrimarySection.settings;
+                          _mobileTab = 0;
+                        });
+                      },
+                      onSelect: (h) {
+                        _onHostSelected(h);
+                        setState(() => _mobileTab = 0);
+                      },
+                      onScan: _openSshScanner,
+                      onAdd: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => const HostEditorDialog(),
+                      ),
+                      onEdit: (h) => showDialog<void>(
+                        context: context,
+                        builder: (_) => HostEditorDialog(existing: h),
+                      ),
+                      onDelete: (h) =>
+                          ref.read(hostsProvider.notifier).deleteHost(h.id),
+                    ),
+                    OutputConsolePane(
+                      logs: logs,
+                      onAbort: (id) =>
+                          ref.read(executionLogsProvider.notifier).abort(id),
+                      onClear: () =>
+                          ref.read(executionLogsProvider.notifier).clear(),
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    // Antigravity-style full-height sidebar extending cleanly behind traffic lights
+                    _OrbSidebar(
+                      hosts: hosts,
+                      selectedId: _section == _PrimarySection.host
+                          ? currentHost?.id
+                          : null,
+                      dashboardSelected: _section == _PrimarySection.dashboard,
+                      settingsSelected: _section == _PrimarySection.settings,
+                      metricsMap: metricsMap,
+                      onSelectDashboard: () =>
+                          setState(() => _section = _PrimarySection.dashboard),
+                      onSelectSettings: () =>
+                          setState(() => _section = _PrimarySection.settings),
+                      onSelect: _onHostSelected,
+                      onScan: _openSshScanner,
+                      onAdd: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => const HostEditorDialog(),
+                      ),
+                      onEdit: (h) => showDialog<void>(
+                        context: context,
+                        builder: (_) => HostEditorDialog(existing: h),
+                      ),
+                      onDelete: (h) =>
+                          ref.read(hostsProvider.notifier).deleteHost(h.id),
+                    ),
+                    VerticalDivider(width: 1, color: p.border),
+                    // Full-height right content pane with minimal 38pt breadcrumb header
+                    Expanded(
+                      child: Column(
+                        children: [
+                          _ContentHeaderBar(
+                            breadcrumbSection: switch (_section) {
+                              _PrimarySection.dashboard => '总览看板',
+                              _PrimarySection.settings => '设置',
+                              _PrimarySection.host =>
+                                currentHost?.name ?? '工作台',
+                            },
+                            onScan: _openSshScanner,
+                            onOpenTerminal: (_section == _PrimarySection.host &&
+                                    currentHost != null)
+                                ? () => Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) =>
+                                            TerminalPage(host: currentHost!),
+                                      ),
+                                    )
+                                : null,
+                            onToggleConsole: !isUltraWide
+                                ? () => setState(
+                                      () => _bottomConsoleOpen =
+                                          !_bottomConsoleOpen,
+                                    )
+                                : null,
+                            consoleOpen: _bottomConsoleOpen,
+                          ),
+                          Expanded(child: workspaceBody),
+                        ],
+                      ),
+                    ),
+                    if (isUltraWide) ...[
+                      VerticalDivider(width: 1, color: p.border),
+                      SizedBox(
+                        width: 370,
+                        child: OutputConsolePane(
+                          logs: logs,
+                          onAbort: (id) => ref
+                              .read(executionLogsProvider.notifier)
+                              .abort(id),
+                          onClear: () =>
+                              ref.read(executionLogsProvider.notifier).clear(),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+          bottomNavigationBar: isMobile
+              ? Container(
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    border: Border(top: BorderSide(color: p.border)),
+                  ),
+                  child: NavigationBar(
+                    height: 58,
+                    backgroundColor: p.surface,
+                    indicatorColor: p.accentSoft,
+                    selectedIndex: _mobileTab,
+                    onDestinationSelected: (i) =>
+                        setState(() => _mobileTab = i),
+                    destinations: const [
+                      NavigationDestination(
+                        icon: Icon(Icons.bolt_outlined, size: 20),
+                        selectedIcon: Icon(Icons.bolt, size: 20),
+                        label: '工作台',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.dns_outlined, size: 20),
+                        selectedIcon: Icon(Icons.dns, size: 20),
+                        label: '主机',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.terminal, size: 20),
+                        selectedIcon: Icon(Icons.terminal, size: 20),
+                        label: '日志',
+                      ),
+                    ],
+                  ),
+                )
+              : null,
+        ),
+      ),
+    );
+  }
+}
+
+class _ContentHeaderBar extends StatelessWidget {
+  const _ContentHeaderBar({
+    required this.breadcrumbSection,
+    required this.onScan,
+    required this.onOpenTerminal,
+    required this.onToggleConsole,
+    required this.consoleOpen,
+  });
+
+  final String breadcrumbSection;
+  final VoidCallback onScan;
+  final VoidCallback? onOpenTerminal;
+  final VoidCallback? onToggleConsole;
+  final bool consoleOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      color: p.canvas,
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(5),
+            child: Image.asset(
+              'assets/icon/app_icon.png',
+              width: 18,
+              height: 18,
+              fit: BoxFit.cover,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            'VPS Pilot',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: p.textPrimary,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Text(
+              '/',
+              style: TextStyle(fontSize: 13, color: p.textMuted),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              breadcrumbSection,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w400,
+                color: p.textSecondary,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '扫描 SSH 主机',
+            onPressed: onScan,
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.radar, size: 16, color: p.textSecondary),
+          ),
+          if (onOpenTerminal != null)
+            IconButton(
+              tooltip: '打开终端',
+              onPressed: onOpenTerminal,
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.terminal, size: 16, color: p.textSecondary),
+            ),
+          if (onToggleConsole != null)
+            IconButton(
+              tooltip: consoleOpen ? '收起控制台' : '展开输出控制台',
+              onPressed: onToggleConsole,
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                Icons.dock_outlined,
+                size: 16,
+                color: consoleOpen ? p.accent : p.textSecondary,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OrbSidebar extends StatelessWidget {
+  const _OrbSidebar({
+    required this.hosts,
+    required this.selectedId,
+    required this.dashboardSelected,
+    required this.settingsSelected,
+    required this.metricsMap,
+    required this.onSelectDashboard,
+    required this.onSelectSettings,
+    required this.onSelect,
+    required this.onScan,
+    required this.onAdd,
+    required this.onEdit,
+    required this.onDelete,
+    this.embeddedMobile = false,
+  });
+
+  final List<VpsHost> hosts;
+  final String? selectedId;
+  final bool dashboardSelected;
+  final bool settingsSelected;
+  final Map<String, AsyncValue<ServerMetrics>> metricsMap;
+  final VoidCallback onSelectDashboard;
+  final VoidCallback onSelectSettings;
+  final void Function(VpsHost) onSelect;
+  final VoidCallback onScan;
+  final VoidCallback onAdd;
+  final void Function(VpsHost) onEdit;
+  final void Function(VpsHost) onDelete;
+  final bool embeddedMobile;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      width: embeddedMobile ? double.infinity : 216,
+      color: embeddedMobile ? p.canvas : p.sidebar,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (!embeddedMobile)
+            SizedBox(height: Platform.isMacOS ? 38 : 10),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+            child: Material(
+              color: dashboardSelected ? p.surface : Colors.transparent,
+              borderRadius: BorderRadius.circular(9),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(9),
+                onTap: onSelectDashboard,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                      color: dashboardSelected ? p.border : Colors.transparent,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.dashboard_outlined,
+                        size: 16,
+                        color: dashboardSelected ? p.accent : p.textSecondary,
+                      ),
+                      const SizedBox(width: 9),
+                      Text(
+                        '总览看板',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: dashboardSelected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: dashboardSelected
+                              ? p.textPrimary
+                              : p.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+            child: Row(
+              children: [
+                Text(
+                  '主机 (${hosts.length})',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: p.textMuted,
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: onAdd,
+                  style: TextButton.styleFrom(
+                    foregroundColor: p.accent,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 26),
+                  ),
+                  child: const Text('+ 添加', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: hosts.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '暂无主机',
+                            style: TextStyle(fontSize: 12.5, color: p.textMuted),
+                          ),
+                          const SizedBox(height: 10),
+                          FilledButton.icon(
+                            onPressed: onScan,
+                            icon: const Icon(Icons.radar, size: 15),
+                            label: const Text('扫描 SSH'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    itemCount: hosts.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 4),
+                    itemBuilder: (ctx, i) {
+                      final h = hosts[i];
+                      final selected = h.id == selectedId;
+                      final m = metricsMap[h.id];
+                      final dotColor = m == null
+                          ? p.textMuted
+                          : m.isLoading
+                              ? p.warning
+                              : m.hasError
+                                  ? p.danger
+                                  : p.success;
+                      return Material(
+                        color: selected ? p.surface : Colors.transparent,
+                        borderRadius: BorderRadius.circular(9),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(9),
+                          onTap: () => onSelect(h),
+                          child: Container(
+                            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                color: selected ? p.border : Colors.transparent,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: dotColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        h.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: selected
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                      Text(
+                                        h.host,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 11,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                PopupMenuButton<String>(
+                                  padding: EdgeInsets.zero,
+                                  icon: Icon(
+                                    Icons.more_horiz,
+                                    size: 16,
+                                    color: p.textMuted,
+                                  ),
+                                  onSelected: (v) {
+                                    if (v == 'edit') onEdit(h);
+                                    if (v == 'delete') onDelete(h);
+                                  },
+                                  itemBuilder: (_) => const [
+                                    PopupMenuItem(
+                                      value: 'edit',
+                                      child: Text('编辑 / 测试连接'),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'delete',
+                                      child: Text('删除'),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          Divider(height: 1, color: p.border),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+            child: Material(
+              color: settingsSelected ? p.surface : Colors.transparent,
+              borderRadius: BorderRadius.circular(9),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(9),
+                onTap: onSelectSettings,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                      color: settingsSelected ? p.border : Colors.transparent,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.settings_outlined,
+                        size: 16,
+                        color: settingsSelected ? p.accent : p.textSecondary,
+                      ),
+                      const SizedBox(width: 9),
+                      Text(
+                        '设置',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: settingsSelected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: settingsSelected
+                              ? p.textPrimary
+                              : p.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WorkbenchCommandsScroll extends StatelessWidget {
+  const _WorkbenchCommandsScroll({
+    required this.host,
+    required this.metrics,
+    required this.pinnedCommands,
+    required this.commands,
+    required this.paramMemory,
+    required this.logs,
+    required this.selectedCategory,
+    required this.dockerCount,
+    required this.searchController,
+    required this.searchFocus,
+    required this.searchQuery,
+    required this.onSearchChanged,
+    required this.onCategoryChanged,
+    required this.onTabChanged,
+    required this.onRefreshMetrics,
+    required this.onOpenTerminal,
+    required this.onScanHost,
+    required this.onAddHost,
+    required this.onAddCommand,
+    required this.onEditCommand,
+    required this.onDeleteCommand,
+    required this.onTogglePin,
+    required this.onRunCommand,
+  });
+
+  final VpsHost? host;
+  final AsyncValue<ServerMetrics>? metrics;
+  final List<QuickCommand> pinnedCommands;
+  final List<QuickCommand> commands;
+  final Map<String, Map<String, String>> paramMemory;
+  final List<ExecutionLogEntry> logs;
+  final CommandCategory? selectedCategory;
+  final int? dockerCount;
+  final TextEditingController searchController;
+  final FocusNode searchFocus;
+  final String searchQuery;
+  final ValueChanged<String> onSearchChanged;
+  final void Function(CommandCategory?) onCategoryChanged;
+  final void Function(int) onTabChanged;
+  final VoidCallback? onRefreshMetrics;
+  final VoidCallback? onOpenTerminal;
+  final VoidCallback onScanHost;
+  final VoidCallback onAddHost;
+  final VoidCallback onAddCommand;
+  final void Function(QuickCommand) onEditCommand;
+  final void Function(QuickCommand) onDeleteCommand;
+  final void Function(QuickCommand) onTogglePin;
+  final void Function(QuickCommand, {bool forceEditParams}) onRunCommand;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 18),
+      children: [
+        // 1. Compact Host Telemetry Card
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+          child: host == null
+              ? _EmptyHostBanner(onScan: onScanHost, onAdd: onAddHost)
+              : _OrbHostTelemetryCard(
+                  host: host!,
+                  metrics: metrics,
+                  onRefresh: onRefreshMetrics!,
+                  onOpenTerminal: onOpenTerminal!,
+                ),
+        ),
+
+        // 2. Plan A Signature: Pinned High-Frequency One-Click Action Strip
+        if (pinnedCommands.isNotEmpty && searchQuery.trim().isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '高频一键操作',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: p.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                LayoutBuilder(
+                  builder: (ctx, constraints) {
+                    final cols = constraints.maxWidth >= 760
+                        ? pinnedCommands.length.clamp(2, 4)
+                        : constraints.maxWidth >= 460
+                            ? 2
+                            : 1;
+                    const gap = 10.0;
+                    final tileWidth =
+                        (constraints.maxWidth - gap * (cols - 1)) / cols;
+                    return Wrap(
+                      spacing: gap,
+                      runSpacing: gap,
+                      children: [
+                        for (final cmd in pinnedCommands)
+                          SizedBox(
+                            width: tileWidth,
+                            child: _PinnedActionTile(
+                              command: cmd,
+                              latestLog: logs
+                                  .where(
+                                    (l) =>
+                                        l.commandId == cmd.id &&
+                                        (host == null || l.hostId == host!.id),
+                                  )
+                                  .firstOrNull,
+                              onRun: () => onRunCommand(cmd),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+
+        // 3. Tab Strip + Category Pills + Structured Command List
+        _WorkbenchTabStrip(
+          activeTab: 0,
+          dockerCount: dockerCount,
+          onTabChanged: onTabChanged,
+          onAddCommand: onAddCommand,
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _CategoryPill(
+                        label: '全部',
+                        selected: selectedCategory == null,
+                        onTap: () => onCategoryChanged(null),
+                      ),
+                      const SizedBox(width: 6),
+                      for (final cat in CommandCategory.values) ...[
+                        _CategoryPill(
+                          label: cat.label,
+                          selected: selectedCategory == cat,
+                          onTap: () => onCategoryChanged(cat),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                width: 176,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(color: p.border),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Icon(Icons.search, size: 13.5, color: p.textMuted),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Transform.translate(
+                        offset: const Offset(0, -1.5),
+                        child: TextField(
+                          controller: searchController,
+                          focusNode: searchFocus,
+                          onChanged: onSearchChanged,
+                          maxLines: 1,
+                          textAlignVertical: TextAlignVertical.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.0,
+                            color: p.textPrimary,
+                          ),
+                          decoration: InputDecoration(
+                            isCollapsed: true,
+                            isDense: true,
+                            filled: false,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            contentPadding: EdgeInsets.zero,
+                            hintText:
+                                '搜索指令 ${Platform.isMacOS ? "⌘K" : "Ctrl+K"}',
+                            hintStyle: TextStyle(
+                              fontSize: 11.5,
+                              height: 1.0,
+                              color: p.textMuted,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (searchQuery.isNotEmpty)
+                      GestureDetector(
+                        onTap: () {
+                          searchController.clear();
+                          onSearchChanged('');
+                        },
+                        child: Icon(Icons.close, size: 13, color: p.textMuted),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 2, 18, 0),
+          child: commands.isEmpty
+              ? Container(
+                  padding: const EdgeInsets.symmetric(vertical: 36),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Text(
+                    searchQuery.isNotEmpty
+                        ? '没有匹配「$searchQuery」的指令'
+                        : '当前分类下还没有快捷指令',
+                    style: TextStyle(fontSize: 12.5, color: p.textMuted),
+                  ),
+                )
+              : Container(
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Column(
+                    children: [
+                      for (var i = 0; i < commands.length; i++) ...[
+                        if (i > 0) Divider(height: 1, color: p.border),
+                        _buildRow(commands[i]),
+                      ],
+                    ],
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRow(QuickCommand cmd) {
+    final saved = host == null
+        ? const <String, String>{}
+        : (paramMemory[ParamMemoryNotifier.keyOf(host!.id, cmd.id)] ??
+            const <String, String>{});
+    final vars = cmd.extractVariables();
+    final resolved = {
+      for (final v in vars) v.name: saved[v.name] ?? v.defaultValue,
+    };
+    final previewCmd = cmd.render(resolved);
+    final canOneClick = !cmd.confirmBeforeRun &&
+        vars.every((v) => (resolved[v.name] ?? '').trim().isNotEmpty);
+    final latestLog = logs
+        .where(
+          (l) => l.commandId == cmd.id && (host == null || l.hostId == host!.id),
+        )
+        .firstOrNull;
+
+    return _CommandActionRow(
+      command: cmd,
+      previewCommand: previewCmd,
+      hasVars: vars.isNotEmpty,
+      canOneClick: canOneClick,
+      latestLog: latestLog,
+      onRun: () => onRunCommand(cmd),
+      onEditParams: () => onRunCommand(cmd, forceEditParams: true),
+      onEdit: () => onEditCommand(cmd),
+      onDelete: () => onDeleteCommand(cmd),
+      onTogglePin: () => onTogglePin(cmd),
+    );
+  }
+}
+
+class _PinnedActionTile extends StatelessWidget {
+  const _PinnedActionTile({
+    required this.command,
+    required this.latestLog,
+    required this.onRun,
+  });
+
+  final QuickCommand command;
+  final ExecutionLogEntry? latestLog;
+  final VoidCallback onRun;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final isRunning = latestLog?.isRunning == true;
+    final lastOk = latestLog != null && !isRunning && latestLog!.exitCode == 0;
+    final subtitle = isRunning
+        ? '正在执行...'
+        : lastOk
+            ? '上次执行成功'
+            : command.description.isNotEmpty
+                ? command.description
+                : command.category.label;
+
+    return Material(
+      color: p.surface,
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        onTap: onRun,
+        borderRadius: BorderRadius.circular(11),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: isRunning ? p.accent : p.border,
+            ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      command.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: lastOk
+                            ? p.success
+                            : isRunning
+                                ? p.accent
+                                : p.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: lastOk
+                      ? p.success.withValues(alpha: 0.12)
+                      : p.accentSoft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: isRunning
+                    ? Padding(
+                        padding: const EdgeInsets.all(7),
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: p.accent,
+                        ),
+                      )
+                    : Icon(
+                        Icons.play_arrow_rounded,
+                        size: 18,
+                        color: lastOk ? p.success : p.accent,
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WorkbenchTabStrip extends StatelessWidget {
+  const _WorkbenchTabStrip({
+    required this.activeTab,
+    required this.dockerCount,
+    required this.onTabChanged,
+    required this.onAddCommand,
+  });
+
+  final int activeTab;
+  final int? dockerCount;
+  final ValueChanged<int> onTabChanged;
+  final VoidCallback onAddCommand;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: p.border)),
+      ),
+      child: Row(
+        children: [
+          _UnderlineTab(
+            label: '全部指令',
+            selected: activeTab == 0,
+            onTap: () => onTabChanged(0),
+          ),
+          const SizedBox(width: 20),
+          _UnderlineTab(
+            label: dockerCount != null ? 'Docker ($dockerCount)' : 'Docker',
+            selected: activeTab == 1,
+            onTap: () => onTabChanged(1),
+          ),
+          const SizedBox(width: 20),
+          _UnderlineTab(
+            label: '代理与服务',
+            selected: activeTab == 2,
+            onTap: () => onTabChanged(2),
+          ),
+          const Spacer(),
+          if (activeTab == 0)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: FilledButton.icon(
+                onPressed: onAddCommand,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                icon: const Icon(Icons.add, size: 14),
+                label: const Text('新建指令', style: TextStyle(fontSize: 12)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyHostBanner extends StatelessWidget {
+  const _EmptyHostBanner({
+    required this.onScan,
+    required this.onAdd,
+  });
+
+  final VoidCallback onScan;
+  final VoidCallback onAdd;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.dns_outlined, color: p.textMuted, size: 20),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '尚未添加 VPS 主机',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                Text(
+                  '一键扫描本机 ~/.ssh/config 或局域网设备，或手动粘贴 ssh 命令添加',
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          OutlinedButton.icon(
+            onPressed: onScan,
+            icon: const Icon(Icons.radar, size: 15),
+            label: const Text('扫描 SSH'),
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            onPressed: onAdd,
+            child: const Text('手动添加'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OrbHostTelemetryCard extends StatefulWidget {
+  const _OrbHostTelemetryCard({
+    required this.host,
+    required this.metrics,
+    required this.onRefresh,
+    required this.onOpenTerminal,
+  });
+
+  final VpsHost host;
+  final AsyncValue<ServerMetrics>? metrics;
+  final VoidCallback onRefresh;
+  final VoidCallback onOpenTerminal;
+
+  @override
+  State<_OrbHostTelemetryCard> createState() => _OrbHostTelemetryCardState();
+}
+
+class _OrbHostTelemetryCardState extends State<_OrbHostTelemetryCard> {
+  bool _expanded = false;
+
+  String _formatMb(int mb) {
+    if (mb >= 1024) {
+      return '${(mb / 1024).toStringAsFixed(1)}G';
+    }
+    return '${mb}M';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final metrics = widget.metrics;
+    final host = widget.host;
+    final statusColor = metrics == null
+        ? p.textMuted
+        : metrics.isLoading
+            ? p.warning
+            : metrics.hasError
+                ? p.danger
+                : p.success;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: p.border),
+      ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: statusColor,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  host.name,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    metrics?.value != null
+                        ? '${host.addressLabel}  ·  ${metrics!.value!.cpuCores}C ${metrics.value!.arch}'
+                        : host.addressLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      color: p.textMuted,
+                    ),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 27),
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                  ),
+                  icon: Icon(
+                    _expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 15,
+                  ),
+                  label: Text(
+                    _expanded ? '收起' : '详情',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  onPressed: widget.onOpenTerminal,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 27),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text('终端', style: TextStyle(fontSize: 11.5)),
+                ),
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  onPressed: widget.onRefresh,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 27),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text('刷新', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: p.border),
+          if (metrics == null || metrics.isLoading)
+            const LinearProgressIndicator(minHeight: 2)
+          else
+            metrics.when(
+              loading: () => const LinearProgressIndicator(minHeight: 2),
+              error: (e, _) => Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.error_outline, size: 15, color: p.danger),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '连接失败：$e',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: p.danger),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              data: (m) => Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    child: LayoutBuilder(
+                      builder: (ctx, constraints) {
+                        final useFourCols = constraints.maxWidth >= 740;
+                        final cols = useFourCols ? 4 : 2;
+                        const gap = 14.0;
+                        final cellWidth =
+                            (constraints.maxWidth - gap * (cols - 1)) / cols;
+                        return Wrap(
+                          spacing: gap,
+                          runSpacing: 12,
+                          children: [
+                            SizedBox(
+                              width: cellWidth,
+                              child: _TelemetryCell(
+                                label: 'CPU (${m.cpuCores}核)',
+                                value:
+                                    '${(m.cpuPercent * 100).toStringAsFixed(0)}%',
+                                subLabel: '负载 ${m.loadAvg}',
+                                progress: m.cpuPercent,
+                              ),
+                            ),
+                            SizedBox(
+                              width: cellWidth,
+                              child: _TelemetryCell(
+                                label: '内存',
+                                value:
+                                    '${_formatMb(m.memUsedMb)} / ${_formatMb(m.memTotalMb)}',
+                                subLabel:
+                                    '${(m.memPercent * 100).toStringAsFixed(0)}% 已用',
+                                progress: m.memPercent,
+                              ),
+                            ),
+                            SizedBox(
+                              width: cellWidth,
+                              child: _TelemetryCell(
+                                label: '磁盘 (/)',
+                                value: '${m.diskUsedLabel} / ${m.diskTotalLabel}',
+                                subLabel:
+                                    '${(m.diskPercent * 100).toStringAsFixed(0)}% 已用',
+                                progress: m.diskPercent,
+                              ),
+                            ),
+                            SizedBox(
+                              width: cellWidth,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Text(
+                                        'Docker · 延迟',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      Text(
+                                        '${m.dockerRunning}/${m.dockerTotal} · ${m.latencyMs}ms',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                          color: m.dockerRunning > 0
+                                              ? p.success
+                                              : p.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '↓ ${ServerMetrics.formatBytes(m.rxBytes)}   ↑ ${ServerMetrics.formatBytes(m.txBytes)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                      color: p.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                  if (_expanded) ...[
+                    Divider(height: 1, color: p.border),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(14, 11, 14, 12),
+                      decoration: BoxDecoration(
+                        color: p.surfaceSubtle.withValues(alpha: 0.65),
+                        borderRadius: const BorderRadius.vertical(
+                          bottom: Radius.circular(11),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Wrap(
+                            spacing: 20,
+                            runSpacing: 8,
+                            children: [
+                              _DetailKv(label: '系统', value: m.osName),
+                              _DetailKv(
+                                label: '内核',
+                                value: '${m.kernel} (${m.arch})',
+                              ),
+                              _DetailKv(label: '运行时间', value: m.uptime),
+                              _DetailKv(
+                                label: 'Swap',
+                                value: m.swapTotalMb > 0
+                                    ? '${_formatMb(m.swapUsedMb)} / ${_formatMb(m.swapTotalMb)}'
+                                    : '未启用',
+                              ),
+                              _DetailKv(
+                                label: 'TCP 连接',
+                                value: '${m.tcpEstablished} 个',
+                              ),
+                              _DetailKv(
+                                label: '进程数',
+                                value: '${m.processCount}',
+                              ),
+                            ],
+                          ),
+                          if (m.topProcesses.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              '资源占用 Top 3 进程',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                for (final proc in m.topProcesses)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: p.surface,
+                                      borderRadius: BorderRadius.circular(5),
+                                      border: Border.all(color: p.border),
+                                    ),
+                                    child: Text(
+                                      proc,
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 11,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DetailKv extends StatelessWidget {
+  const _DetailKv({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$label：',
+          style: TextStyle(fontSize: 11.5, color: p.textMuted),
+        ),
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+            color: p.textPrimary,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TelemetryCell extends StatelessWidget {
+  const _TelemetryCell({
+    required this.label,
+    required this.value,
+    required this.subLabel,
+    required this.progress,
+  });
+
+  final String label;
+  final String value;
+  final String subLabel;
+  final double progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final barColor = progress > 0.85
+        ? p.danger
+        : progress > 0.65
+            ? p.warning
+            : p.accent;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(label, style: TextStyle(fontSize: 11, color: p.textMuted)),
+            const Spacer(),
+            Text(
+              value,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: p.textPrimary,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(3),
+          child: LinearProgressIndicator(
+            value: progress.clamp(0.0, 1.0),
+            minHeight: 4.5,
+            backgroundColor: p.surfaceSubtle,
+            color: barColor,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          subLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontFeatures: const [FontFeature.tabularFigures()],
+            color: p.textMuted,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _UnderlineTab extends StatelessWidget {
+  const _UnderlineTab({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(2, 6, 2, 9),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? p.accent : Colors.transparent,
+              width: 2,
+            ),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? p.accent : p.textMuted,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CategoryPill extends StatelessWidget {
+  const _CategoryPill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected ? p.accentSoft : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: selected ? p.accent.withValues(alpha: 0.35) : p.border,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? p.accent : p.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CommandActionRow extends StatelessWidget {
+  const _CommandActionRow({
+    required this.command,
+    required this.previewCommand,
+    required this.hasVars,
+    required this.canOneClick,
+    required this.latestLog,
+    required this.onRun,
+    required this.onEditParams,
+    required this.onEdit,
+    required this.onDelete,
+    required this.onTogglePin,
+  });
+
+  final QuickCommand command;
+  final String previewCommand;
+  final bool hasVars;
+  final bool canOneClick;
+  final ExecutionLogEntry? latestLog;
+  final VoidCallback onRun;
+  final VoidCallback onEditParams;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
+  final VoidCallback onTogglePin;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final badgeText = command.outputMode == CommandOutputMode.badge &&
+            latestLog != null &&
+            latestLog!.output.isNotEmpty
+        ? latestLog!.output.split('\n').first.trim()
+        : null;
+
+    return InkWell(
+      onTap: onRun,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      if (command.pinned) ...[
+                        Icon(Icons.push_pin, size: 12, color: p.accent),
+                        const SizedBox(width: 5),
+                      ],
+                      Flexible(
+                        child: Text(
+                          command.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          command.category.label,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            color: p.textSecondary,
+                          ),
+                        ),
+                      ),
+                      if (badgeText != null) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: (latestLog?.exitCode == 0
+                                    ? p.success
+                                    : p.danger)
+                                .withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            badgeText,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: latestLog?.exitCode == 0
+                                  ? p.success
+                                  : p.danger,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Tooltip(
+                    message: previewCommand,
+                    waitDuration: const Duration(milliseconds: 500),
+                    child: Text(
+                      previewCommand,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: p.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasVars) ...[
+                  IconButton(
+                    tooltip: '修改参数并执行',
+                    onPressed: onEditParams,
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.tune, size: 16, color: p.textSecondary),
+                  ),
+                  const SizedBox(width: 2),
+                ],
+                OutlinedButton(
+                  onPressed: onRun,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 28),
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                  ),
+                  child: Text(
+                    canOneClick ? '运行' : '执行',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  padding: EdgeInsets.zero,
+                  icon: Icon(Icons.more_vert, size: 16, color: p.textMuted),
+                  onSelected: (v) {
+                    if (v == 'pin') onTogglePin();
+                    if (v == 'edit') onEdit();
+                    if (v == 'delete') onDelete();
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'pin',
+                      child: Text(command.pinned ? '取消高频置顶' : '设为高频置顶'),
+                    ),
+                    const PopupMenuItem(value: 'edit', child: Text('编辑指令')),
+                    const PopupMenuItem(value: 'delete', child: Text('删除')),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomConsoleDock extends StatelessWidget {
+  const _BottomConsoleDock({
+    required this.isOpen,
+    required this.logs,
+    required this.onToggle,
+    required this.onAbort,
+    required this.onClear,
+  });
+
+  final bool isOpen;
+  final List<ExecutionLogEntry> logs;
+  final VoidCallback onToggle;
+  final void Function(String entryId) onAbort;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    if (isOpen) {
+      return SizedBox(
+        height: 230,
+        child: OutputConsolePane(
+          logs: logs,
+          onAbort: onAbort,
+          onClear: onClear,
+          onClose: onToggle,
+        ),
+      );
+    }
+
+    final latest = logs.firstOrNull;
+    return InkWell(
+      onTap: onToggle,
+      child: Container(
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: p.surface,
+          border: Border(top: BorderSide(color: p.border)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.terminal, size: 14, color: p.textMuted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                latest == null
+                    ? '输出控制台（点击展开）'
+                    : '最近执行：${latest.commandTitle} · ${latest.isRunning ? "执行中..." : latest.aborted ? "已中止" : "exit ${latest.exitCode}"}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+              ),
+            ),
+            Icon(Icons.keyboard_arrow_up, size: 17, color: p.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RunConfirmDialog extends StatefulWidget {
+  const _RunConfirmDialog({
+    required this.host,
+    required this.command,
+    required this.vars,
+    required this.values,
+  });
+
+  final VpsHost host;
+  final QuickCommand command;
+  final List<CommandVariable> vars;
+  final Map<String, String> values;
+
+  @override
+  State<_RunConfirmDialog> createState() => _RunConfirmDialogState();
+}
+
+class _RunConfirmDialogState extends State<_RunConfirmDialog> {
+  late final Map<String, TextEditingController> _controllers;
+
+  @override
+  void initState() {
+    super.initState();
+    _controllers = {
+      for (final v in widget.vars)
+        v.name: TextEditingController(
+          text: widget.values[v.name] ?? v.defaultValue,
+        ),
+    };
+  }
+
+  @override
+  void dispose() {
+    for (final c in _controllers.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final currentMap = {
+      for (final e in _controllers.entries) e.key: e.value.text,
+    };
+    final preview = widget.command.render(currentMap);
+
+    return AlertDialog(
+      title: Text('执行：${widget.command.title}'),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${widget.host.name} · ${widget.host.addressLabel}',
+                style: TextStyle(fontSize: 12, color: p.textMuted),
+              ),
+              if (widget.vars.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                for (final v in widget.vars) ...[
+                  TextField(
+                    controller: _controllers[v.name],
+                    decoration: InputDecoration(
+                      labelText: v.name,
+                      helperText: '执行后自动为当前主机记住此参数',
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+              ],
+              const SizedBox(height: 8),
+              Text(
+                '命令预览',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: p.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: p.consoleBg,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  preview,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 12,
+                    color: Color(0xFF38BDF8),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: () {
+            for (final e in _controllers.entries) {
+              widget.values[e.key] = e.value.text;
+            }
+            Navigator.of(context).pop(true);
+          },
+          icon: const Icon(Icons.play_arrow, size: 16),
+          label: const Text('立即执行'),
+        ),
+      ],
+    );
+  }
+}

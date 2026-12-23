@@ -1,0 +1,177 @@
+import Cocoa
+import FlutterMacOS
+
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
+  private var statusItem: NSStatusItem?
+  private var statusChannel: FlutterMethodChannel?
+  private var closeToMenuBar: Bool = false
+  private var hostSummaries: [[String: Any]] = []
+
+  override func awakeFromNib() {
+    let flutterViewController = FlutterViewController()
+    let windowFrame = self.frame
+    self.contentViewController = flutterViewController
+    self.setFrame(windowFrame, display: true)
+    self.title = "VPS Pilot"
+    self.titleVisibility = .hidden
+    self.titlebarAppearsTransparent = true
+    self.styleMask.insert(.fullSizeContentView)
+    let toolbar = NSToolbar(identifier: "VPSPilotCompactToolbar")
+    toolbar.showsBaselineSeparator = false
+    self.toolbar = toolbar
+    if #available(macOS 11.0, *) {
+      self.toolbarStyle = .unifiedCompact
+    }
+    self.minSize = NSSize(width: 760, height: 540)
+    self.delegate = self
+
+    RegisterGeneratedPlugins(registry: flutterViewController)
+    setupStatusBarChannel(controller: flutterViewController)
+
+    super.awakeFromNib()
+  }
+
+  private func setupStatusBarChannel(controller: FlutterViewController) {
+    let channel = FlutterMethodChannel(
+      name: "dev.vpspilot/status_bar",
+      binaryMessenger: controller.engine.binaryMessenger
+    )
+    self.statusChannel = channel
+
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      if call.method == "updateStatusBar",
+         let args = call.arguments as? [String: Any] {
+        let enabled = args["enabled"] as? Bool ?? true
+        let hideOnClose = args["closeToMenuBar"] as? Bool ?? false
+        let title = args["title"] as? String ?? ""
+        let hosts = args["hosts"] as? [[String: Any]] ?? []
+        DispatchQueue.main.async {
+          self.applyStatusBarUpdate(
+            enabled: enabled,
+            closeToMenuBar: hideOnClose,
+            title: title,
+            hosts: hosts
+          )
+        }
+        result(nil)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func applyStatusBarUpdate(
+    enabled: Bool,
+    closeToMenuBar: Bool,
+    title: String,
+    hosts: [[String: Any]]
+  ) {
+    self.closeToMenuBar = closeToMenuBar
+    if let appDelegate = NSApp.delegate as? AppDelegate {
+      appDelegate.closeToMenuBar = closeToMenuBar
+    }
+    self.hostSummaries = hosts
+
+    if !enabled {
+      if let item = statusItem {
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
+      }
+      return
+    }
+
+    if statusItem == nil {
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+      if let button = item.button {
+        if #available(macOS 11.0, *) {
+          let img = NSImage(
+            systemSymbolName: "terminal.fill",
+            accessibilityDescription: "VPS Pilot"
+          )
+          img?.isTemplate = true
+          button.image = img
+          button.imagePosition = .imageLeading
+        }
+      }
+      statusItem = item
+    }
+
+    if let button = statusItem?.button {
+      button.title = title.isEmpty ? "" : " \(title)"
+      button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    }
+
+    rebuildMenu()
+  }
+
+  private func rebuildMenu() {
+    let menu = NSMenu()
+
+    let header = NSMenuItem(title: "VPS Pilot 节点状态", action: nil, keyEquivalent: "")
+    header.isEnabled = false
+    menu.addItem(header)
+
+    if hostSummaries.isEmpty {
+      let empty = NSMenuItem(title: "  暂无已添加主机", action: nil, keyEquivalent: "")
+      empty.isEnabled = false
+      menu.addItem(empty)
+    } else {
+      for h in hostSummaries {
+        let name = h["name"] as? String ?? "-"
+        let online = h["online"] as? Bool ?? false
+        let detail = h["detail"] as? String ?? "未探测"
+        let dot = online ? "●" : "○"
+        let item = NSMenuItem(
+          title: "\(dot) \(name)   \(detail)",
+          action: #selector(showMainWindow),
+          keyEquivalent: ""
+        )
+        item.target = self
+        menu.addItem(item)
+      }
+    }
+
+    menu.addItem(NSMenuItem.separator())
+
+    let openItem = NSMenuItem(title: "显示主窗口", action: #selector(showMainWindow), keyEquivalent: "o")
+    openItem.target = self
+    menu.addItem(openItem)
+
+    let refreshItem = NSMenuItem(title: "刷新全部节点", action: #selector(refreshAllHosts), keyEquivalent: "r")
+    refreshItem.target = self
+    menu.addItem(refreshItem)
+
+    menu.addItem(NSMenuItem.separator())
+
+    let quitItem = NSMenuItem(title: "退出 VPS Pilot", action: #selector(quitApp), keyEquivalent: "q")
+    quitItem.target = self
+    menu.addItem(quitItem)
+
+    statusItem?.menu = menu
+  }
+
+  @objc private func showMainWindow() {
+    NSApp.activate(ignoringOtherApps: true)
+    self.makeKeyAndOrderFront(nil)
+  }
+
+  @objc private func refreshAllHosts() {
+    statusChannel?.invokeMethod("refreshAll", arguments: nil)
+  }
+
+  @objc private func quitApp() {
+    NSApp.terminate(nil)
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if closeToMenuBar && statusItem != nil {
+      self.orderOut(nil)
+      return false
+    }
+    return true
+  }
+}
