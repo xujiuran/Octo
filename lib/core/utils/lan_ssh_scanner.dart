@@ -51,37 +51,49 @@ class LanSshScanner {
         RegExp(r'^172\.(1[6-9]|2\d|3[0-1])\.').hasMatch(ip);
   }
 
-  /// Concurrently probes `<subnetPrefix>.1..254` on [port] for open SSH servers.
+  /// Concurrently probes `<subnetPrefix>.1..254` on one or more [ports]
+  /// (or single [port] when [ports] is omitted) for open SSH servers.
   static Stream<LanScanProgress> scanSubnet({
     required String subnetPrefix,
     int port = 22,
+    List<int>? ports,
     Duration timeout = const Duration(milliseconds: 350),
     int concurrency = 48,
     bool Function()? isCancelled,
   }) async* {
-    const total = 254;
+    final targetPorts = (ports != null && ports.isNotEmpty)
+        ? ports.where((p) => p >= 1 && p <= 65535).toSet().toList()
+        : <int>[port];
+    if (targetPorts.isEmpty) {
+      targetPorts.add(22);
+    }
+
+    final targets = <(String, int)>[
+      for (final p in targetPorts)
+        for (var i = 1; i <= 254; i++) ('$subnetPrefix.$i', p),
+    ];
+    final total = targets.length;
     var scanned = 0;
     final found = <VpsHost>[];
 
-    final ips = [for (var i = 1; i <= total; i++) '$subnetPrefix.$i'];
     final controller = StreamController<LanScanProgress>();
 
     Future<void> runPool() async {
       var cursor = 0;
 
       Future<void> worker() async {
-        while (cursor < ips.length) {
+        while (cursor < targets.length) {
           if (isCancelled?.call() == true) return;
-          final ip = ips[cursor++];
-          final open = await _probePort(ip, port, timeout);
+          final (ip, targetPort) = targets[cursor++];
+          final open = await _probePort(ip, targetPort, timeout);
           scanned++;
           if (open) {
             found.add(
               VpsHost(
                 id: _uuid.v4(),
-                name: 'SSH $ip',
+                name: targetPort == 22 ? 'SSH $ip' : 'SSH $ip:$targetPort',
                 host: ip,
-                port: port,
+                port: targetPort,
                 username: 'root',
                 authType: SshAuthType.password,
                 group: '局域网扫描',

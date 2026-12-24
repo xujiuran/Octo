@@ -1,5 +1,25 @@
 enum SshAuthType { password, privateKey }
 
+class SshEndpoint {
+  const SshEndpoint(this.host, this.port);
+
+  final String host;
+  final int port;
+
+  String get label => '$host:$port';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SshEndpoint && host == other.host && port == other.port;
+
+  @override
+  int get hashCode => Object.hash(host, port);
+
+  @override
+  String toString() => label;
+}
+
 class VpsHost {
   const VpsHost({
     required this.id,
@@ -12,6 +32,8 @@ class VpsHost {
     this.tags = const [],
     this.note = '',
     this.identityFilePath,
+    this.fallbackPorts = const [],
+    this.fallbackHost,
   });
 
   final String id;
@@ -24,8 +46,58 @@ class VpsHost {
   final List<String> tags;
   final String note;
   final String? identityFilePath;
+  final List<int> fallbackPorts;
+  final String? fallbackHost;
 
   String get addressLabel => '$username@$host:$port';
+
+  /// Parses comma/space/semicolon-separated port numbers, keeping valid
+  /// ports (1..65535) deduplicated in input order.
+  static List<int> parsePortList(String raw) {
+    final result = <int>[];
+    final seen = <int>{};
+    for (final token in raw.split(RegExp(r'[\s,;，；]+'))) {
+      final t = token.trim();
+      if (t.isEmpty) continue;
+      final p = int.tryParse(t);
+      if (p != null && p >= 1 && p <= 65535 && seen.add(p)) {
+        result.add(p);
+      }
+    }
+    return result;
+  }
+
+  /// Ordered list of `(host, port)` endpoints to try:
+  /// 1. Primary `host:port`
+  /// 2. Primary `host` with each `fallbackPorts`
+  /// 3. `fallbackHost` (if configured) with `port` and each `fallbackPorts`
+  List<SshEndpoint> candidateEndpoints() {
+    final endpoints = <SshEndpoint>[];
+    final seen = <SshEndpoint>{};
+
+    void addIfNew(String h, int p) {
+      final trimmed = h.trim();
+      if (trimmed.isEmpty || p < 1 || p > 65535) return;
+      final ep = SshEndpoint(trimmed, p);
+      if (seen.add(ep)) {
+        endpoints.add(ep);
+      }
+    }
+
+    addIfNew(host, port);
+    for (final p in fallbackPorts) {
+      addIfNew(host, p);
+    }
+
+    final fb = fallbackHost?.trim();
+    if (fb != null && fb.isNotEmpty) {
+      addIfNew(fb, port);
+      for (final p in fallbackPorts) {
+        addIfNew(fb, p);
+      }
+    }
+    return endpoints;
+  }
 
   VpsHost copyWith({
     String? id,
@@ -38,6 +110,9 @@ class VpsHost {
     List<String>? tags,
     String? note,
     String? identityFilePath,
+    List<int>? fallbackPorts,
+    String? fallbackHost,
+    bool clearFallbackHost = false,
   }) {
     return VpsHost(
       id: id ?? this.id,
@@ -50,6 +125,9 @@ class VpsHost {
       tags: tags ?? this.tags,
       note: note ?? this.note,
       identityFilePath: identityFilePath ?? this.identityFilePath,
+      fallbackPorts: fallbackPorts ?? this.fallbackPorts,
+      fallbackHost:
+          clearFallbackHost ? null : (fallbackHost ?? this.fallbackHost),
     );
   }
 
@@ -64,6 +142,9 @@ class VpsHost {
         'tags': tags,
         'note': note,
         if (identityFilePath != null) 'identityFilePath': identityFilePath,
+        if (fallbackPorts.isNotEmpty) 'fallbackPorts': fallbackPorts,
+        if (fallbackHost != null && fallbackHost!.trim().isNotEmpty)
+          'fallbackHost': fallbackHost!.trim(),
       };
 
   factory VpsHost.fromJson(Map<String, dynamic> json) {
@@ -84,6 +165,14 @@ class VpsHost {
           const [],
       note: json['note'] as String? ?? '',
       identityFilePath: json['identityFilePath'] as String?,
+      fallbackPorts: (json['fallbackPorts'] as List<dynamic>?)
+              ?.map((e) => (e as num).toInt())
+              .where((p) => p >= 1 && p <= 65535)
+              .toList() ??
+          const [],
+      fallbackHost: (json['fallbackHost'] as String?)?.trim().isEmpty == true
+          ? null
+          : (json['fallbackHost'] as String?)?.trim(),
     );
   }
 }

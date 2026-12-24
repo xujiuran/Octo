@@ -133,4 +133,41 @@ blog.example.com,198.51.100.10 ssh-rsa AAAA
       expect(UpdateService.isNewerVersion('0.9.9', '1.0.0'), isFalse);
     });
   });
+
+  group('VpsHost multi-port & fallback endpoints', () {
+    test('parses comma/space separated port lists safely', () {
+      expect(VpsHost.parsePortList('22, 2222，2022; 22 abc 99999 -1'), [
+        22,
+        2222,
+        2022,
+      ]);
+      expect(VpsHost.parsePortList(''), isEmpty);
+    });
+
+    test('builds ordered deduplicated candidate endpoints', () {
+      const host = VpsHost(
+        id: 'h1',
+        name: 'vps1',
+        host: '1.2.3.4',
+        port: 22,
+        fallbackPorts: [2222, 22, 2022],
+        fallbackHost: '100.69.208.6',
+      );
+      expect(
+        host.candidateEndpoints().map((e) => e.label).toList(),
+        [
+          '1.2.3.4:22',
+          '1.2.3.4:2222',
+          '1.2.3.4:2022',
+          '100.69.208.6:22',
+          '100.69.208.6:2222',
+          '100.69.208.6:2022',
+        ],
+      );
+
+      final roundTripped = VpsHost.fromJson(host.toJson());
+      expect(roundTripped.fallbackPorts, [2222, 22, 2022]);
+      expect(roundTripped.fallbackHost, '100.69.208.6');
+    });
+  });
 }

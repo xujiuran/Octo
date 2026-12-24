@@ -36,6 +36,8 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
   bool _lanCancelled = false;
   double _lanProgress = 0;
   int _lanScannedCount = 0;
+  int _lanTotalCount = 254;
+  List<int> _lanScanPorts = const [22];
   List<VpsHost> _lanHosts = [];
   final Set<String> _selectedLanIds = {};
   StreamSubscription<LanScanProgress>? _lanSub;
@@ -200,7 +202,14 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
       );
       return;
     }
-    final port = int.tryParse(_portCtrl.text.trim()) ?? 22;
+    final rawPorts = _portCtrl.text.trim();
+    final ports = rawPorts.isEmpty ? [22] : VpsHost.parsePortList(rawPorts);
+    if (ports.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('端口格式无效，支持单个或多个端口如 22,2222')),
+      );
+      return;
+    }
 
     _lanSub?.cancel();
     setState(() {
@@ -208,13 +217,15 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
       _lanCancelled = false;
       _lanProgress = 0;
       _lanScannedCount = 0;
+      _lanTotalCount = 254 * ports.length;
+      _lanScanPorts = ports;
       _lanHosts = [];
       _selectedLanIds.clear();
     });
 
     _lanSub = LanSshScanner.scanSubnet(
       subnetPrefix: prefix,
-      port: port,
+      ports: ports,
       isCancelled: () => _lanCancelled,
     ).listen(
       (progress) {
@@ -222,6 +233,7 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
         setState(() {
           _lanProgress = progress.ratio;
           _lanScannedCount = progress.scanned;
+          _lanTotalCount = progress.total;
           _lanHosts = progress.found;
           for (final h in progress.found) {
             if (!_alreadyExists(h)) {
@@ -448,12 +460,12 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
             ),
             const SizedBox(width: 8),
             SizedBox(
-              width: 108,
+              width: 146,
               child: _InlineLabeledInput(
                 label: '端口',
                 controller: _portCtrl,
-                hintText: '22',
-                keyboardType: TextInputType.number,
+                hintText: '22,2222',
+                keyboardType: TextInputType.text,
               ),
             ),
             const SizedBox(width: 8),
@@ -493,7 +505,7 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
           const SizedBox(height: 4),
           Text(
             _lanScanning
-                ? '正在探测 ${_subnetCtrl.text}.1~254（$_lanScannedCount/254），已发现 ${_lanHosts.length} 台...'
+                ? '正在探测 ${_subnetCtrl.text}.1~254 · 端口 ${_lanScanPorts.join(",")}（$_lanScannedCount/$_lanTotalCount），已发现 ${_lanHosts.length} 台...'
                 : '扫描完成：共发现 ${_lanHosts.length} 台开放 SSH 的局域网设备',
             style: TextStyle(fontSize: 11.5, color: p.textMuted),
           ),

@@ -14,6 +14,7 @@ class FleetDashboardView extends ConsumerStatefulWidget {
     required this.hosts,
     required this.onOpenHost,
     required this.onOpenTerminal,
+    required this.onEditHost,
     required this.onScanHost,
     required this.onAddHost,
   });
@@ -21,6 +22,7 @@ class FleetDashboardView extends ConsumerStatefulWidget {
   final List<VpsHost> hosts;
   final void Function(VpsHost host) onOpenHost;
   final void Function(VpsHost host) onOpenTerminal;
+  final void Function(VpsHost host) onEditHost;
   final VoidCallback onScanHost;
   final VoidCallback onAddHost;
 
@@ -264,6 +266,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
                           .refreshHost(host),
                       onOpenWorkspace: () => widget.onOpenHost(host),
                       onOpenTerminal: () => widget.onOpenTerminal(host),
+                      onEditHost: () => widget.onEditHost(host),
                     ),
                   ),
               ],
@@ -338,6 +341,7 @@ class _HostBoardCard extends StatelessWidget {
     required this.onRefresh,
     required this.onOpenWorkspace,
     required this.onOpenTerminal,
+    required this.onEditHost,
   });
 
   final VpsHost host;
@@ -345,6 +349,7 @@ class _HostBoardCard extends StatelessWidget {
   final VoidCallback onRefresh;
   final VoidCallback onOpenWorkspace;
   final VoidCallback onOpenTerminal;
+  final VoidCallback onEditHost;
 
   String _formatMb(int mb) {
     if (mb >= 1024) return '${(mb / 1024).toStringAsFixed(1)}G';
@@ -494,11 +499,31 @@ class _HostBoardCard extends StatelessWidget {
                       padding: EdgeInsets.symmetric(vertical: 18),
                       child: LinearProgressIndicator(minHeight: 3),
                     ),
-                    error: (e, _) => Text(
-                      '采集失败：$e',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: p.danger),
+                    error: (e, _) => Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '采集失败：$e',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: p.danger),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: onEditHost,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 27),
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          child: const Text(
+                            '修改配置',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
                     ),
                     data: (m) => Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

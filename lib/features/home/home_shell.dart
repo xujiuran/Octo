@@ -242,6 +242,16 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
   }
 
+  Future<void> _editHostAndRefresh(VpsHost host) async {
+    final updated = await showDialog<VpsHost>(
+      context: context,
+      builder: (_) => HostEditorDialog(existing: host),
+    );
+    if (updated != null && mounted) {
+      ref.read(metricsMapProvider.notifier).refreshHost(updated);
+    }
+  }
+
   Future<void> _openSshScanner() async {
     final added = await showDialog<int>(
       context: context,
@@ -461,6 +471,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                     builder: (_) => TerminalPage(host: h),
                   ),
                 ),
+                onEditHost: _editHostAndRefresh,
                 onScanHost: _openSshScanner,
                 onAddHost: () => showDialog<void>(
                   context: context,
@@ -515,6 +526,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                               builder: (_) => TerminalPage(host: currentHost!),
                             ),
                           ),
+                  onEditHost: currentHost == null
+                      ? null
+                      : () => _editHostAndRefresh(currentHost!),
                   onScanHost: _openSshScanner,
                   onAddHost: () => showDialog<void>(
                     context: context,
@@ -568,6 +582,8 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                       TerminalPage(host: currentHost!),
                                 ),
                               ),
+                              onEditHost: () =>
+                                  _editHostAndRefresh(currentHost!),
                             ),
                     ),
                     _WorkbenchTabStrip(
@@ -713,10 +729,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                         context: context,
                         builder: (_) => const HostEditorDialog(),
                       ),
-                      onEdit: (h) => showDialog<void>(
-                        context: context,
-                        builder: (_) => HostEditorDialog(existing: h),
-                      ),
+                      onEdit: _editHostAndRefresh,
                       onDelete: (h) =>
                           ref.read(hostsProvider.notifier).deleteHost(h.id),
                     ),
@@ -751,10 +764,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                         context: context,
                         builder: (_) => const HostEditorDialog(),
                       ),
-                      onEdit: (h) => showDialog<void>(
-                        context: context,
-                        builder: (_) => HostEditorDialog(existing: h),
-                      ),
+                      onEdit: _editHostAndRefresh,
                       onDelete: (h) =>
                           ref.read(hostsProvider.notifier).deleteHost(h.id),
                     ),
@@ -1145,6 +1155,8 @@ class _OrbSidebar extends StatelessWidget {
                                 ),
                                 PopupMenuButton<String>(
                                   padding: EdgeInsets.zero,
+                                  tooltip: '更多操作',
+                                  offset: const Offset(0, 26),
                                   icon: Icon(
                                     Icons.more_horiz,
                                     size: 16,
@@ -1154,14 +1166,57 @@ class _OrbSidebar extends StatelessWidget {
                                     if (v == 'edit') onEdit(h);
                                     if (v == 'delete') onDelete(h);
                                   },
-                                  itemBuilder: (_) => const [
+                                  itemBuilder: (_) => [
                                     PopupMenuItem(
                                       value: 'edit',
-                                      child: Text('编辑 / 测试连接'),
+                                      height: 32,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.tune,
+                                            size: 14.5,
+                                            color: p.textSecondary,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '编辑 / 测试连接',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              color: p.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
+                                    const PopupMenuDivider(height: 6),
                                     PopupMenuItem(
                                       value: 'delete',
-                                      child: Text('删除'),
+                                      height: 32,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.delete_outline,
+                                            size: 14.5,
+                                            color: p.danger,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '删除主机',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              color: p.danger,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -1262,6 +1317,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
     required this.onTabChanged,
     required this.onRefreshMetrics,
     required this.onOpenTerminal,
+    required this.onEditHost,
     required this.onScanHost,
     required this.onAddHost,
     required this.onAddCommand,
@@ -1287,6 +1343,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
   final void Function(int) onTabChanged;
   final VoidCallback? onRefreshMetrics;
   final VoidCallback? onOpenTerminal;
+  final VoidCallback? onEditHost;
   final VoidCallback onScanHost;
   final VoidCallback onAddHost;
   final VoidCallback onAddCommand;
@@ -1312,6 +1369,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
                   metrics: metrics,
                   onRefresh: onRefreshMetrics!,
                   onOpenTerminal: onOpenTerminal!,
+                  onEditHost: onEditHost!,
                 ),
         ),
 
@@ -1763,12 +1821,14 @@ class _OrbHostTelemetryCard extends StatefulWidget {
     required this.metrics,
     required this.onRefresh,
     required this.onOpenTerminal,
+    required this.onEditHost,
   });
 
   final VpsHost host;
   final AsyncValue<ServerMetrics>? metrics;
   final VoidCallback onRefresh;
   final VoidCallback onOpenTerminal;
+  final VoidCallback onEditHost;
 
   @override
   State<_OrbHostTelemetryCard> createState() => _OrbHostTelemetryCardState();
@@ -1898,6 +1958,19 @@ class _OrbHostTelemetryCardState extends State<_OrbHostTelemetryCard> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: p.danger),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: widget.onEditHost,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 27),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      icon: const Icon(Icons.tune, size: 13.5),
+                      label: const Text(
+                        '修改配置',
+                        style: TextStyle(fontSize: 11.5),
                       ),
                     ),
                   ],
@@ -2421,6 +2494,8 @@ class _CommandActionRow extends StatelessWidget {
                 ),
                 PopupMenuButton<String>(
                   padding: EdgeInsets.zero,
+                  tooltip: '更多操作',
+                  offset: const Offset(0, 26),
                   icon: Icon(Icons.more_vert, size: 16, color: p.textMuted),
                   onSelected: (v) {
                     if (v == 'pin') onTogglePin();
@@ -2430,10 +2505,76 @@ class _CommandActionRow extends StatelessWidget {
                   itemBuilder: (_) => [
                     PopupMenuItem(
                       value: 'pin',
-                      child: Text(command.pinned ? '取消高频置顶' : '设为高频置顶'),
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            command.pinned
+                                ? Icons.push_pin_outlined
+                                : Icons.push_pin,
+                            size: 14.5,
+                            color: p.textSecondary,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            command.pinned ? '取消高频置顶' : '设为高频置顶',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    const PopupMenuItem(value: 'edit', child: Text('编辑指令')),
-                    const PopupMenuItem(value: 'delete', child: Text('删除')),
+                    PopupMenuItem(
+                      value: 'edit',
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.edit_outlined,
+                            size: 14.5,
+                            color: p.textSecondary,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '编辑指令',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuDivider(height: 6),
+                    PopupMenuItem(
+                      value: 'delete',
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.delete_outline,
+                            size: 14.5,
+                            color: p.danger,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '删除',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: p.danger,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
               ],

@@ -51,12 +51,14 @@ class ConnectionTestResult {
     required this.success,
     required this.duration,
     this.hostname,
+    this.connectedEndpoint,
     this.error,
   });
 
   final bool success;
   final Duration duration;
   final String? hostname;
+  final String? connectedEndpoint;
   final String? error;
 }
 
@@ -66,6 +68,7 @@ class SshPool {
   );
 
   final Map<String, SSHClient> _clients = {};
+  final Map<String, SshEndpoint> _activeEndpoints = {};
   final Map<String, Future<SSHClient>> _connecting = {};
 
   static String stripAnsi(String input) => input.replaceAll(_ansiRegex, '');
@@ -74,6 +77,8 @@ class SshPool {
     final client = _clients[hostId];
     return client != null && !client.isClosed;
   }
+
+  SshEndpoint? activeEndpoint(String hostId) => _activeEndpoints[hostId];
 
   /// Gets an existing active SSH client or establishes a new connection.
   Future<SSHClient> getClient(VpsHost host, HostSecret secret) async {
@@ -87,24 +92,25 @@ class SshPool {
       return pending;
     }
 
-    final future = _connect(host, secret);
+    final future = () async {
+      final (client, endpoint) = await _connect(host, secret);
+      _clients[host.id] = client;
+      _activeEndpoints[host.id] = endpoint;
+      return client;
+    }();
     _connecting[host.id] = future;
     try {
-      final client = await future;
-      _clients[host.id] = client;
-      return client;
+      return await future;
     } finally {
       _connecting.remove(host.id);
     }
   }
 
-  Future<SSHClient> _connect(VpsHost host, HostSecret secret) async {
-    final socket = await SSHSocket.connect(
-      host.host,
-      host.port,
-      timeout: const Duration(seconds: 10),
-    );
-
+  Future<(SSHClient, SshEndpoint)> _connect(
+    VpsHost host,
+    HostSecret secret, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
     List<SSHKeyPair>? identities;
     if (host.authType == SshAuthType.privateKey) {
       String? pem = secret.privateKey;
@@ -128,18 +134,46 @@ class SshPool {
       }
     }
 
-    final client = SSHClient(
-      socket,
-      username: host.username,
-      identities: identities,
-      onPasswordRequest: host.authType == SshAuthType.password
-          ? () => secret.password ?? ''
-          : null,
-      keepAliveInterval: const Duration(seconds: 25),
-    );
+    final endpoints = host.candidateEndpoints();
+    final errors = <String>[];
 
-    await client.authenticated;
-    return client;
+    for (final ep in endpoints) {
+      SSHSocket? socket;
+      SSHClient? client;
+      try {
+        socket = await SSHSocket.connect(
+          ep.host,
+          ep.port,
+          timeout: timeout,
+        );
+        client = SSHClient(
+          socket,
+          username: host.username,
+          identities: identities,
+          onPasswordRequest: host.authType == SshAuthType.password
+              ? () => secret.password ?? ''
+              : null,
+          keepAliveInterval: const Duration(seconds: 25),
+        );
+        await client.authenticated;
+        return (client, ep);
+      } on SSHAuthFailError {
+        client?.close();
+        rethrow;
+      } on SSHAuthAbortError {
+        client?.close();
+        rethrow;
+      } catch (e) {
+        client?.close();
+        if (client == null) {
+          socket?.destroy();
+        }
+        errors.add('${ep.label} ($e)');
+        if (endpoints.length == 1) rethrow;
+      }
+    }
+
+    throw StateError('所有端点均连接失败：${errors.join("；")}');
   }
 
   String _cleanIdentityPath(String rawPath) {
@@ -168,7 +202,8 @@ class SshPool {
     final sw = Stopwatch()..start();
     SSHClient? client;
     try {
-      client = await _connect(host, secret);
+      final (connectedClient, endpoint) = await _connect(host, secret);
+      client = connectedClient;
       final bytes = await client.run('hostname');
       sw.stop();
       final hostname = utf8.decode(bytes, allowMalformed: true).trim();
@@ -176,6 +211,7 @@ class SshPool {
         success: true,
         duration: sw.elapsed,
         hostname: hostname.isEmpty ? host.host : hostname,
+        connectedEndpoint: endpoint.label,
       );
     } catch (e) {
       sw.stop();
@@ -410,6 +446,7 @@ echo "TOP:$(ps -eo comm,%cpu,%mem --sort=-%mem 2>/dev/null | awk "NR>1 && NR<=4{
 
   void disconnect(String hostId) {
     final client = _clients.remove(hostId);
+    _activeEndpoints.remove(hostId);
     client?.close();
   }
 
@@ -418,5 +455,6 @@ echo "TOP:$(ps -eo comm,%cpu,%mem --sort=-%mem 2>/dev/null | awk "NR>1 && NR<=4{
       client.close();
     }
     _clients.clear();
+    _activeEndpoints.clear();
   }
 }

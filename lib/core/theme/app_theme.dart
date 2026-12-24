@@ -250,8 +250,25 @@ class AppTheme {
           borderSide: BorderSide(color: c.accent, width: 1.5),
         ),
       ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: c.surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 4,
+        shadowColor: Colors.black.withValues(alpha: 0.14),
+        menuPadding: const EdgeInsets.symmetric(vertical: 4),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(9),
+          side: BorderSide(color: c.border),
+        ),
+        textStyle: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+          color: c.textPrimary,
+        ),
+      ),
       dialogTheme: DialogThemeData(
         backgroundColor: c.surface,
+        surfaceTintColor: Colors.transparent,
         elevation: 8,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
