@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/app_settings.dart';
+import '../models/host_snapshot.dart';
 import '../models/port_forward_rule.dart';
 import '../models/quick_command.dart';
 import '../models/server_metrics.dart';
@@ -465,6 +466,181 @@ final servicesMapProvider = NotifierProvider<ServicesMapNotifier,
   ServicesMapNotifier.new,
 );
 
+class PortsMapNotifier
+    extends Notifier<Map<String, AsyncValue<List<ListeningPortInfo>>>> {
+  @override
+  Map<String, AsyncValue<List<ListeningPortInfo>>> build() => const {};
+
+  Future<void> refreshHost(VpsHost host) async {
+    state = {...state, host.id: const AsyncLoading()};
+    try {
+      final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
+      final list =
+          await ref.read(sshPoolProvider).fetchListeningPorts(host, secret);
+      state = {...state, host.id: AsyncData(list)};
+    } catch (e, st) {
+      state = {...state, host.id: AsyncError(e, st)};
+    }
+  }
+}
+
+final portsMapProvider = NotifierProvider<PortsMapNotifier,
+    Map<String, AsyncValue<List<ListeningPortInfo>>>>(
+  PortsMapNotifier.new,
+);
+
+class SpeedMapNotifier
+    extends Notifier<Map<String, AsyncValue<NetworkSpeedReport>>> {
+  @override
+  Map<String, AsyncValue<NetworkSpeedReport>> build() => const {};
+
+  Future<void> runForHost(VpsHost host, List<VpsHost> allHosts) async {
+    state = {...state, host.id: const AsyncLoading()};
+    try {
+      final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
+      final peers = allHosts
+          .where((h) => h.id != host.id && h.host.trim().isNotEmpty)
+          .take(4)
+          .map((h) => ('节点 ${h.name}', h.host.trim()))
+          .toList();
+      final report = await ref
+          .read(sshPoolProvider)
+          .runSpeedTest(host, secret, extraTargets: peers);
+      state = {...state, host.id: AsyncData(report)};
+    } catch (e, st) {
+      state = {...state, host.id: AsyncError(e, st)};
+    }
+  }
+}
+
+final speedMapProvider = NotifierProvider<SpeedMapNotifier,
+    Map<String, AsyncValue<NetworkSpeedReport>>>(
+  SpeedMapNotifier.new,
+);
+
+class OpsStatsNotifier extends AsyncNotifier<OpsStats> {
+  @override
+  Future<OpsStats> build() => ref.read(appStorageProvider).loadOpsStats();
+
+  Future<void> recordCommandRun(String shellCommand) async {
+    final lines = shellCommand
+        .split(RegExp(r'[\n;&]+'))
+        .where((s) => s.trim().isNotEmpty)
+        .length
+        .clamp(1, 20);
+    final cur = state.value ?? const OpsStats();
+    final next = cur.copyWith(
+      commandsRun: cur.commandsRun + 1,
+      linesSaved: cur.linesSaved + lines,
+    );
+    await ref.read(appStorageProvider).saveOpsStats(next);
+    state = AsyncData(next);
+  }
+
+  Future<void> recordRaceRun() async {
+    final cur = state.value ?? const OpsStats();
+    final next = cur.copyWith(racesRun: cur.racesRun + 1);
+    await ref.read(appStorageProvider).saveOpsStats(next);
+    state = AsyncData(next);
+  }
+
+  Future<void> recordSnapshotTaken() async {
+    final cur = state.value ?? const OpsStats();
+    final next = cur.copyWith(snapshotsTaken: cur.snapshotsTaken + 1);
+    await ref.read(appStorageProvider).saveOpsStats(next);
+    state = AsyncData(next);
+  }
+}
+
+final opsStatsProvider =
+    AsyncNotifierProvider<OpsStatsNotifier, OpsStats>(OpsStatsNotifier.new);
+
+class SnapshotsNotifier extends AsyncNotifier<List<HostSnapshot>> {
+  static const _uuid = Uuid();
+
+  @override
+  Future<List<HostSnapshot>> build() =>
+      ref.read(appStorageProvider).loadSnapshots();
+
+  Future<HostSnapshot> captureHost(VpsHost host, {String? label}) async {
+    final storage = ref.read(appStorageProvider);
+    final secret = await storage.loadHostSecret(host.id);
+    final pool = ref.read(sshPoolProvider);
+    final watched = ref.read(watchedServicesProvider).value ??
+        AppStorage.defaultWatchedServices;
+
+    final metricsFuture = pool.fetchMetrics(host, secret);
+    final portsFuture = pool.fetchListeningPorts(host, secret);
+    final dockerFuture = pool
+        .fetchDockerContainers(host, secret)
+        .catchError((_) => const <DockerContainerInfo>[]);
+    final servicesFuture = pool
+        .fetchWatchedServices(host, secret, watched)
+        .catchError((_) => const <SystemServiceInfo>[]);
+
+    final metrics = await metricsFuture;
+    final ports = await portsFuture;
+    final containers = await dockerFuture;
+    final services = await servicesFuture;
+
+    final now = DateTime.now();
+    final defaultLabel =
+        '${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+
+    final snap = HostSnapshot(
+      id: _uuid.v4(),
+      hostId: host.id,
+      label: (label != null && label.trim().isNotEmpty)
+          ? label.trim()
+          : defaultLabel,
+      capturedAt: now,
+      ports: ports
+          .map(
+            (p) =>
+                '${p.protocol}:${p.port}${p.processName.isNotEmpty ? " (${p.processName})" : ""}',
+          )
+          .toList(),
+      containers: {for (final c in containers) c.name: c.state},
+      services: {for (final s in services) s.name: s.activeState},
+      memUsedMb: metrics.memUsedMb,
+      memTotalMb: metrics.memTotalMb,
+      diskUsedLabel: '${metrics.diskUsedLabel}/${metrics.diskTotalLabel}',
+      latencyMs: metrics.latencyMs,
+    );
+
+    final current = [snap, ...(state.value ?? const <HostSnapshot>[])];
+    // Keep at most 15 snapshots per host.
+    final counts = <String, int>{};
+    final trimmed = <HostSnapshot>[];
+    for (final s in current) {
+      final c = counts[s.hostId] ?? 0;
+      if (c < 15) {
+        trimmed.add(s);
+        counts[s.hostId] = c + 1;
+      }
+    }
+
+    await storage.saveSnapshots(trimmed);
+    state = AsyncData(trimmed);
+    await ref.read(opsStatsProvider.notifier).recordSnapshotTaken();
+    return snap;
+  }
+
+  Future<void> deleteSnapshot(String id) async {
+    final current = (state.value ?? const <HostSnapshot>[])
+        .where((s) => s.id != id)
+        .toList();
+    await ref.read(appStorageProvider).saveSnapshots(current);
+    state = AsyncData(current);
+  }
+}
+
+final snapshotsProvider =
+    AsyncNotifierProvider<SnapshotsNotifier, List<HostSnapshot>>(
+  SnapshotsNotifier.new,
+);
+
 class ExecutionLogEntry {
   const ExecutionLogEntry({
     required this.id,
@@ -583,6 +759,7 @@ class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
     }
 
     try {
+      ref.read(opsStatsProvider.notifier).recordCommandRun(shellCommand);
       final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
       final res = await ref.read(sshPoolProvider).runCommand(
         host: host,

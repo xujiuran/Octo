@@ -464,6 +464,241 @@ echo "TOP:$(ps -eo comm,%cpu,%mem --sort=-%mem 2>/dev/null | awk "NR>1 && NR<=4{
     return list;
   }
 
+  /// Parses `ss -tulpnH` output into structured [ListeningPortInfo] items.
+  static List<ListeningPortInfo> parseListeningPortsOutput(String raw) {
+    final result = <ListeningPortInfo>[];
+    final seen = <String>{};
+    final procRegex = RegExp(r'"([^"]+)",pid=(\d+)');
+
+    for (final rawLine in const LineSplitter().convert(raw)) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      final cols = line.split(RegExp(r'\s+'));
+      if (cols.length < 5) continue;
+
+      final netid = cols[0].toLowerCase();
+      if (!netid.startsWith('tcp') && !netid.startsWith('udp')) continue;
+      final proto = netid.startsWith('udp') ? 'udp' : 'tcp';
+
+      // Standard ss -tulpnH columns: Netid State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port [Process]
+      final localAddrPort = cols[4];
+      final lastColon = localAddrPort.lastIndexOf(':');
+      if (lastColon <= 0 || lastColon >= localAddrPort.length - 1) continue;
+
+      final bindAddr = localAddrPort
+          .substring(0, lastColon)
+          .replaceAll('[', '')
+          .replaceAll(']', '')
+          .split('%')
+          .first;
+      final port = int.tryParse(localAddrPort.substring(lastColon + 1));
+      if (port == null || port <= 0) continue;
+
+      String procName = '';
+      int? pid;
+      final rest = cols.length > 6 ? cols.sublist(6).join(' ') : '';
+      final m = procRegex.firstMatch(rest);
+      if (m != null) {
+        procName = m.group(1) ?? '';
+        pid = int.tryParse(m.group(2) ?? '');
+      }
+
+      final dedupKey = '$proto|$bindAddr|$port';
+      if (!seen.add(dedupKey)) continue;
+
+      result.add(
+        ListeningPortInfo(
+          protocol: proto,
+          bindAddress: bindAddr,
+          port: port,
+          processName: procName,
+          pid: pid,
+        ),
+      );
+    }
+
+    result.sort((a, b) {
+      final portCmp = a.port.compareTo(b.port);
+      if (portCmp != 0) return portCmp;
+      return a.protocol.compareTo(b.protocol);
+    });
+    return result;
+  }
+
+  /// Fetches listening TCP/UDP ports on the remote VPS.
+  Future<List<ListeningPortInfo>> fetchListeningPorts(
+    VpsHost host,
+    HostSecret secret,
+  ) async {
+    const cmd =
+        r'''LC_ALL=C sh -c 'sudo -n ss -tulpnH 2>/dev/null || ss -tulpnH 2>/dev/null || ss -tulpn 2>/dev/null | tail -n +2' ''';
+    final res = await runCommand(host: host, secret: secret, command: cmd);
+    return parseListeningPortsOutput(res.output);
+  }
+
+  /// Measures TCP connect latency from this local device to the VPS.
+  Future<LocalTcpPingResult> pingHostTcp(
+    VpsHost host, {
+    int attempts = 4,
+  }) async {
+    final ep = _activeEndpoints[host.id] ?? host.candidateEndpoints().first;
+    final samples = <int>[];
+
+    for (var i = 0; i < attempts; i++) {
+      final sw = Stopwatch()..start();
+      SSHSocket? s;
+      try {
+        s = await ProxySshSocket.connect(
+          ep.host,
+          ep.port,
+          proxy: _proxyConfig,
+          timeout: const Duration(seconds: 4),
+        );
+        sw.stop();
+        samples.add(sw.elapsedMilliseconds);
+      } catch (_) {
+        sw.stop();
+      } finally {
+        s?.destroy();
+      }
+      if (i < attempts - 1) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+    }
+
+    return LocalTcpPingResult(
+      endpoint: ep.label,
+      samplesMs: samples,
+      attempts: attempts,
+    );
+  }
+
+  /// Runs a lightweight agentless bandwidth, exit-IP, and outbound latency
+  /// benchmark on the remote VPS using built-in `curl` and `ping`.
+  Future<NetworkSpeedReport> runSpeedTest(
+    VpsHost host,
+    HostSecret secret, {
+    List<(String label, String target)> extraTargets = const [],
+  }) async {
+    final localPingFuture = pingHostTcp(host, attempts: 4);
+
+    final targets = <(String, String)>[
+      ('Cloudflare', '1.1.1.1'),
+      ('Google DNS', '8.8.8.8'),
+      ('阿里 DNS', '223.5.5.5'),
+      ('腾讯 DNS', '119.29.29.29'),
+      ...extraTargets,
+    ];
+
+    final targetLines = targets
+        .where((t) => RegExp(r'^[a-zA-Z0-9._-]+$').hasMatch(t.$2))
+        .map((t) => '${t.$1}|${t.$2}')
+        .join('\n');
+
+    final script = '''
+LC_ALL=C sh -c '
+DL=\$(curl -4 -sS -m 20 -o /dev/null -w "%{speed_download} %{time_starttransfer}" "https://speed.cloudflare.com/__down?bytes=25000000" 2>/dev/null || echo "0 0")
+echo "DL:\$DL"
+
+UL=\$(dd if=/dev/zero bs=1M count=5 2>/dev/null | curl -4 -sS -m 20 -o /dev/null -w "%{speed_upload}" -X POST --data-binary @- "https://speed.cloudflare.com/__up" 2>/dev/null || echo "0")
+echo "UL:\$UL"
+
+IPINFO=\$(curl -4 -sS -m 8 "https://ipinfo.io/json" 2>/dev/null | tr "\\n" " ")
+echo "IPINFO:\$IPINFO"
+
+cat << "EOF_TARGETS" | while IFS="|" read -r LABEL TARGET; do
+  [ -z "\$TARGET" ] && continue
+  OUT=\$(ping -c 3 -W 2 -i 0.2 "\$TARGET" 2>/dev/null || ping -c 3 -W 2 "\$TARGET" 2>/dev/null || true)
+  LOSS=\$(printf "%s" "\$OUT" | grep -oE "[0-9]+% packet loss" | head -n 1 | grep -oE "[0-9]+" || echo "100")
+  AVG=\$(printf "%s" "\$OUT" | awk -F"/" "/rtt|round-trip/{print \\\$5}" | head -n 1)
+  echo "PING:\$LABEL||\$TARGET||\$AVG||\$LOSS"
+done
+$targetLines
+EOF_TARGETS
+'
+''';
+
+    final res = await runCommand(host: host, secret: secret, command: script);
+    final localPing = await localPingFuture;
+    return parseSpeedTestOutput(res.output, localPing: localPing);
+  }
+
+  /// Parses the structured output from [runSpeedTest].
+  static NetworkSpeedReport parseSpeedTestOutput(
+    String raw, {
+    LocalTcpPingResult? localPing,
+  }) {
+    double? downloadMbps;
+    double? uploadMbps;
+    int? ttfbMs;
+    String exitIp = '-';
+    String exitLocation = '-';
+    String exitOrg = '-';
+    final latencies = <LatencyTargetResult>[];
+
+    for (final line in const LineSplitter().convert(raw)) {
+      if (line.startsWith('DL:')) {
+        final parts = line.substring(3).trim().split(RegExp(r'\s+'));
+        final bytesPerSec =
+            parts.isNotEmpty ? double.tryParse(parts[0]) ?? 0 : 0.0;
+        if (bytesPerSec > 0) {
+          downloadMbps = (bytesPerSec * 8) / 1000000.0;
+        }
+        if (parts.length > 1) {
+          final ttfbSec = double.tryParse(parts[1]) ?? 0;
+          if (ttfbSec > 0) ttfbMs = (ttfbSec * 1000).round();
+        }
+      } else if (line.startsWith('UL:')) {
+        final bytesPerSec = double.tryParse(line.substring(3).trim()) ?? 0;
+        if (bytesPerSec > 0) {
+          uploadMbps = (bytesPerSec * 8) / 1000000.0;
+        }
+      } else if (line.startsWith('IPINFO:')) {
+        final rawJson = line.substring(7).trim();
+        if (rawJson.startsWith('{')) {
+          try {
+            final map = jsonDecode(rawJson) as Map<String, dynamic>;
+            exitIp = (map['ip'] as String?)?.trim() ?? '-';
+            final city = (map['city'] as String?)?.trim() ?? '';
+            final region = (map['region'] as String?)?.trim() ?? '';
+            final country = (map['country'] as String?)?.trim() ?? '';
+            final locParts = [city, region, country]
+                .where((s) => s.isNotEmpty)
+                .toList();
+            if (locParts.isNotEmpty) {
+              exitLocation = locParts.join(', ');
+            }
+            exitOrg = (map['org'] as String?)?.trim() ?? '-';
+          } catch (_) {}
+        }
+      } else if (line.startsWith('PING:')) {
+        final parts = line.substring(5).split('||');
+        if (parts.length >= 4) {
+          latencies.add(
+            LatencyTargetResult(
+              label: parts[0].trim(),
+              target: parts[1].trim(),
+              avgMs: double.tryParse(parts[2].trim()),
+              lossPercent: int.tryParse(parts[3].trim()) ?? 0,
+            ),
+          );
+        }
+      }
+    }
+
+    return NetworkSpeedReport(
+      downloadMbps: downloadMbps,
+      uploadMbps: uploadMbps,
+      ttfbMs: ttfbMs,
+      exitIp: exitIp,
+      exitLocation: exitLocation,
+      exitOrg: exitOrg,
+      localPing: localPing,
+      latencyTargets: latencies,
+      capturedAt: DateTime.now(),
+    );
+  }
+
   void disconnect(String hostId) {
     final client = _clients.remove(hostId);
     _activeEndpoints.remove(hostId);

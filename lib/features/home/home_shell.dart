@@ -20,6 +20,9 @@ import '../console/output_console_pane.dart';
 import '../dashboard/fleet_dashboard_view.dart';
 import '../hosts/host_editor_dialog.dart';
 import '../hosts/ssh_scan_dialog.dart';
+import '../network/ports_panel.dart';
+import '../network/snapshot_panel.dart';
+import '../network/speed_test_panel.dart';
 import '../services/docker_panel.dart';
 import '../services/systemd_panel.dart';
 import '../settings/settings_view.dart';
@@ -520,6 +523,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                         ref
                             .read(servicesMapProvider.notifier)
                             .refreshHost(currentHost);
+                      } else if (tab == 4 &&
+                          ref.read(portsMapProvider)[currentHost.id] == null) {
+                        ref
+                            .read(portsMapProvider.notifier)
+                            .refreshHost(currentHost);
                       }
                     }
                   },
@@ -614,6 +622,12 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                             ref
                                 .read(servicesMapProvider.notifier)
                                 .refreshHost(currentHost);
+                          } else if (tab == 4 &&
+                              ref.read(portsMapProvider)[currentHost.id] ==
+                                  null) {
+                            ref
+                                .read(portsMapProvider.notifier)
+                                .refreshHost(currentHost);
                           }
                         }
                       },
@@ -623,18 +637,27 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                       ),
                     ),
                     Expanded(
-                      child: _workspaceTab == 1
-                          ? DockerPanel(
-                              host: currentHost,
-                              onExecuted: (_) => _handlePanelExecuted(width),
-                            )
-                          : _workspaceTab == 2
-                              ? SystemdPanel(
-                                  host: currentHost,
-                                  onExecuted: (_) =>
-                                      _handlePanelExecuted(width),
-                                )
-                              : TunnelsPanel(host: currentHost),
+                      child: switch (_workspaceTab) {
+                        1 => DockerPanel(
+                            host: currentHost,
+                            onExecuted: (_) => _handlePanelExecuted(width),
+                          ),
+                        2 => SystemdPanel(
+                            host: currentHost,
+                            onExecuted: (_) => _handlePanelExecuted(width),
+                          ),
+                        3 => TunnelsPanel(host: currentHost),
+                        4 => PortsPanel(
+                            host: currentHost,
+                            onJumpToTunnels: () =>
+                                setState(() => _workspaceTab = 3),
+                          ),
+                        5 => SpeedTestPanel(
+                            host: currentHost,
+                            allHosts: hosts,
+                          ),
+                        _ => SnapshotPanel(host: currentHost),
+                      },
                     ),
                   ],
                 ),
@@ -1737,35 +1760,62 @@ class _WorkbenchTabStrip extends StatelessWidget {
       ),
       child: Row(
         children: [
-          _UnderlineTab(
-            label: '全部指令',
-            selected: activeTab == 0,
-            onTap: () => onTabChanged(0),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _UnderlineTab(
+                    label: '全部指令',
+                    selected: activeTab == 0,
+                    onTap: () => onTabChanged(0),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label:
+                        dockerCount != null ? 'Docker ($dockerCount)' : 'Docker',
+                    selected: activeTab == 1,
+                    onTap: () => onTabChanged(1),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label: '代理与服务',
+                    selected: activeTab == 2,
+                    onTap: () => onTabChanged(2),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label: activeTunnelCount > 0
+                        ? '端口转发 ($activeTunnelCount)'
+                        : '端口转发',
+                    selected: activeTab == 3,
+                    onTap: () => onTabChanged(3),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label: '端口占用',
+                    selected: activeTab == 4,
+                    onTap: () => onTabChanged(4),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label: '网络测速',
+                    selected: activeTab == 5,
+                    onTap: () => onTabChanged(5),
+                  ),
+                  const SizedBox(width: 18),
+                  _UnderlineTab(
+                    label: '快照对比',
+                    selected: activeTab == 6,
+                    onTap: () => onTabChanged(6),
+                  ),
+                ],
+              ),
+            ),
           ),
-          const SizedBox(width: 20),
-          _UnderlineTab(
-            label: dockerCount != null ? 'Docker ($dockerCount)' : 'Docker',
-            selected: activeTab == 1,
-            onTap: () => onTabChanged(1),
-          ),
-          const SizedBox(width: 20),
-          _UnderlineTab(
-            label: '代理与服务',
-            selected: activeTab == 2,
-            onTap: () => onTabChanged(2),
-          ),
-          const SizedBox(width: 20),
-          _UnderlineTab(
-            label: activeTunnelCount > 0
-                ? '端口转发 ($activeTunnelCount)'
-                : '端口转发',
-            selected: activeTab == 3,
-            onTap: () => onTabChanged(3),
-          ),
-          const Spacer(),
           if (activeTab == 0)
             Padding(
-              padding: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.only(left: 10, bottom: 6),
               child: FilledButton.icon(
                 onPressed: onAddCommand,
                 style: FilledButton.styleFrom(

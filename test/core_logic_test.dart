@@ -1,4 +1,5 @@
 import 'package:test/test.dart';
+import 'package:vps_pilot/core/models/host_snapshot.dart';
 import 'package:vps_pilot/core/models/port_forward_rule.dart';
 import 'package:vps_pilot/core/models/quick_command.dart';
 import 'package:vps_pilot/core/models/service_models.dart';
@@ -200,6 +201,87 @@ blog.example.com,198.51.100.10 ssh-rsa AAAA
       expect(restored.remoteHost, '127.0.0.1');
       expect(restored.useHttps, isTrue);
       expect(restored.localUrl, 'https://127.0.0.1:2053/panel');
+    });
+  });
+
+  group('Listening ports & Speed test parsers', () {
+    test('parses ss -tulpnH output with process name and PID', () {
+      const sample = '''
+tcp   LISTEN 0 4096 127.0.0.1:8080 0.0.0.0:* users:(("glance",pid=1234,fd=7))
+tcp   LISTEN 0 4096 *:443 *:* users:(("xray",pid=567,fd=3))
+udp   UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("hysteria",pid=890,fd=5))
+''';
+      final ports = SshPool.parseListeningPortsOutput(sample);
+      expect(ports.length, 3);
+      expect(ports[0].port, 443);
+      expect(ports[0].protocol, 'tcp');
+      expect(ports[0].isLocalOnly, isFalse);
+      expect(ports[0].processName, 'xray');
+      expect(ports[0].pid, 567);
+
+      expect(ports[1].port, 443);
+      expect(ports[1].protocol, 'udp');
+
+      expect(ports[2].port, 8080);
+      expect(ports[2].isLocalOnly, isTrue);
+      expect(ports[2].processName, 'glance');
+      expect(ports[2].pid, 1234);
+    });
+
+    test('parses speed test output into Mbps, exit IP, and latencies', () {
+      const sample = '''
+DL:12500000 0.042
+UL:6250000
+IPINFO:{"ip":"192.0.2.10","city":"Phoenix","region":"Arizona","country":"US","org":"AS31898 Oracle"}
+PING:Cloudflare||1.1.1.1||12.4||0
+PING:Google DNS||8.8.8.8||||100
+''';
+      final report = SshPool.parseSpeedTestOutput(sample);
+      expect(report.downloadMbps, closeTo(100.0, 0.01));
+      expect(report.uploadMbps, closeTo(50.0, 0.01));
+      expect(report.ttfbMs, 42);
+      expect(report.exitIp, '192.0.2.10');
+      expect(report.exitLocation, 'Phoenix, Arizona, US');
+      expect(report.exitOrg, 'AS31898 Oracle');
+      expect(report.latencyTargets.length, 2);
+      expect(report.latencyTargets[0].avgMs, 12.4);
+      expect(report.latencyTargets[1].reachable, isFalse);
+    });
+
+    test('computes HostSnapshot diff for added/removed ports and containers',
+        () {
+      final before = HostSnapshot(
+        id: 's1',
+        hostId: 'h1',
+        label: 'Before',
+        capturedAt: DateTime(2026, 12, 24, 10, 0),
+        ports: const ['tcp:22 (sshd)', 'tcp:80 (nginx)'],
+        containers: const {'glance': 'running', 'kuma': 'running'},
+        services: const {'nginx': 'active', 'x-ui': 'active'},
+        memUsedMb: 1000,
+        latencyMs: 120,
+      );
+      final after = HostSnapshot(
+        id: 's2',
+        hostId: 'h1',
+        label: 'After',
+        capturedAt: DateTime(2026, 12, 24, 11, 0),
+        ports: const ['tcp:22 (sshd)', 'tcp:443 (xray)', 'tcp:8080 (glance)'],
+        containers: const {'glance': 'running', 'kuma': 'exited', 'redis': 'running'},
+        services: const {'nginx': 'active', 'x-ui': 'failed'},
+        memUsedMb: 1250,
+        latencyMs: 95,
+      );
+
+      final diff = SnapshotDiff.compare(before, after);
+      expect(diff.hasChanges, isTrue);
+      expect(diff.addedPorts, ['tcp:443 (xray)', 'tcp:8080 (glance)']);
+      expect(diff.removedPorts, ['tcp:80 (nginx)']);
+      expect(diff.addedContainers, ['redis (running)']);
+      expect(diff.changedContainers, [('kuma', 'running', 'exited')]);
+      expect(diff.changedServices, [('x-ui', 'active', 'failed')]);
+      expect(diff.memDeltaMb, 250);
+      expect(diff.latencyDeltaMs, -25);
     });
   });
 }

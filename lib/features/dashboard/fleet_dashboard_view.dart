@@ -7,6 +7,8 @@ import '../../core/models/server_metrics.dart';
 import '../../core/models/vps_host.dart';
 import '../../core/state/app_providers.dart';
 import '../../core/theme/app_theme.dart';
+import '../network/fleet_race_view.dart';
+import '../pet/cyber_pet_widget.dart';
 
 class FleetDashboardView extends ConsumerStatefulWidget {
   const FleetDashboardView({
@@ -32,6 +34,8 @@ class FleetDashboardView extends ConsumerStatefulWidget {
 
 class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
   bool _autoRefresh = false;
+  bool _showTopologyRace = false;
+  bool _isRacing = false;
   Timer? _timer;
 
   @override
@@ -141,56 +145,110 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
       children: [
-        // Dashboard header bar
+        // Dashboard header bar (responsive, zero horizontal overflow)
         Row(
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '节点监控看板',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.3,
-                    color: p.textPrimary,
-                  ),
-                ),
-                Text(
-                  '共 ${hosts.length} 台主机 · 实时通过 SSH 采集，无需服务端 Agent',
-                  style: TextStyle(fontSize: 12, color: p.textMuted),
-                ),
-              ],
-            ),
-            const Spacer(),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  '自动刷新 15s',
-                  style: TextStyle(fontSize: 12, color: p.textSecondary),
-                ),
-                const SizedBox(width: 6),
-                SizedBox(
-                  height: 26,
-                  child: FittedBox(
-                    child: Switch(
-                      value: _autoRefresh,
-                      onChanged: _toggleAutoRefresh,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '节点监控看板',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.3,
+                      color: p.textPrimary,
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                FilledButton.icon(
-                  onPressed: _refreshAll,
-                  icon: const Icon(Icons.refresh, size: 15),
-                  label: const Text('刷新全部'),
-                ),
-              ],
+                  Text(
+                    '共 ${hosts.length} 台主机 · 实时通过 SSH 采集，无需服务端 Agent',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: p.textMuted),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: p.surfaceSubtle,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.border),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _BoardModePill(
+                    label: '监控卡片',
+                    selected: !_showTopologyRace,
+                    onTap: () => setState(() => _showTopologyRace = false),
+                  ),
+                  _BoardModePill(
+                    label: '拓扑与赛马',
+                    selected: _showTopologyRace,
+                    onTap: () => setState(() => _showTopologyRace = true),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+
+        // Cyber Ops Companion Banner
+        CyberPetBanner(hosts: hosts, isRacing: _isRacing),
+        const SizedBox(height: 12),
+
+        if (_showTopologyRace)
+          FleetRaceView(
+            hosts: hosts,
+            onOpenHost: widget.onOpenHost,
+            onRacingChanged: (v) {
+              if (mounted) setState(() => _isRacing = v);
+            },
+          )
+        else ...[
+          Row(
+            children: [
+              Text(
+                '实时概览',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: p.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '自动刷新 15s',
+                style: TextStyle(fontSize: 12, color: p.textSecondary),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                height: 26,
+                child: FittedBox(
+                  child: Switch(
+                    value: _autoRefresh,
+                    onChanged: _toggleAutoRefresh,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              FilledButton.icon(
+                onPressed: _refreshAll,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 29),
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                ),
+                icon: const Icon(Icons.refresh, size: 14),
+                label: const Text('刷新全部', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
 
         // Top 4 KPI summary cards
         LayoutBuilder(
@@ -273,7 +331,45 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
             );
           },
         ),
+        ],
       ],
+    );
+  }
+}
+
+class _BoardModePill extends StatelessWidget {
+  const _BoardModePill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected ? p.surface : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+          border: selected ? Border.all(color: p.border) : null,
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? p.textPrimary : p.textMuted,
+          ),
+        ),
+      ),
     );
   }
 }

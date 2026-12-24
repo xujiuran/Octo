@@ -103,3 +103,95 @@ class ParsedSshQuickInput {
     );
   }
 }
+
+class ListeningPortInfo {
+  const ListeningPortInfo({
+    required this.protocol,
+    required this.bindAddress,
+    required this.port,
+    this.processName = '',
+    this.pid,
+  });
+
+  final String protocol; // tcp / udp
+  final String bindAddress;
+  final int port;
+  final String processName;
+  final int? pid;
+
+  bool get isLocalOnly {
+    final b = bindAddress.trim().toLowerCase();
+    return b == '127.0.0.1' ||
+        b == '::1' ||
+        b == '[::1]' ||
+        b.startsWith('127.0.0.') ||
+        b.startsWith('127.0.0.53');
+  }
+
+  String get displayBind => isLocalOnly ? '仅本机 ($bindAddress)' : '公网 ($bindAddress)';
+}
+
+class LocalTcpPingResult {
+  const LocalTcpPingResult({
+    required this.endpoint,
+    required this.samplesMs,
+    required this.attempts,
+  });
+
+  final String endpoint;
+  final List<int> samplesMs;
+  final int attempts;
+
+  int get lossPercent {
+    if (attempts <= 0) return 0;
+    return (((attempts - samplesMs.length) * 100) / attempts).round();
+  }
+
+  int? get minMs =>
+      samplesMs.isEmpty ? null : samplesMs.reduce((a, b) => a < b ? a : b);
+  int? get maxMs =>
+      samplesMs.isEmpty ? null : samplesMs.reduce((a, b) => a > b ? a : b);
+  int? get avgMs => samplesMs.isEmpty
+      ? null
+      : (samplesMs.reduce((a, b) => a + b) / samplesMs.length).round();
+}
+
+class LatencyTargetResult {
+  const LatencyTargetResult({
+    required this.label,
+    required this.target,
+    this.avgMs,
+    this.lossPercent = 0,
+  });
+
+  final String label;
+  final String target;
+  final double? avgMs;
+  final int lossPercent;
+
+  bool get reachable => avgMs != null;
+}
+
+class NetworkSpeedReport {
+  const NetworkSpeedReport({
+    this.downloadMbps,
+    this.uploadMbps,
+    this.ttfbMs,
+    this.exitIp = '-',
+    this.exitLocation = '-',
+    this.exitOrg = '-',
+    this.localPing,
+    this.latencyTargets = const [],
+    required this.capturedAt,
+  });
+
+  final double? downloadMbps;
+  final double? uploadMbps;
+  final int? ttfbMs;
+  final String exitIp;
+  final String exitLocation;
+  final String exitOrg;
+  final LocalTcpPingResult? localPing;
+  final List<LatencyTargetResult> latencyTargets;
+  final DateTime capturedAt;
+}

@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/app_settings.dart';
+import '../models/host_snapshot.dart';
 import '../models/port_forward_rule.dart';
 import '../models/quick_command.dart';
 import '../models/vps_host.dart';
@@ -20,6 +21,8 @@ class AppStorage {
   static const _watchedServicesKey = 'vps_pilot_watched_services_v1';
   static const _settingsKey = 'vps_pilot_settings_v1';
   static const _portForwardsKey = 'vps_pilot_port_forwards_v1';
+  static const _snapshotsKey = 'vps_pilot_snapshots_v1';
+  static const _opsStatsKey = 'vps_pilot_ops_stats_v1';
   static const _secretPrefix = 'vps_pilot_secret_';
 
   static const List<String> defaultWatchedServices = [
@@ -208,6 +211,38 @@ class AppStorage {
       _portForwardsKey,
       jsonEncode(rules.map((r) => r.toJson()).toList()),
     );
+  }
+
+  Future<List<HostSnapshot>> loadSnapshots() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_snapshotsKey);
+    if (raw == null || raw.isEmpty) return const [];
+    final list = jsonDecode(raw) as List<dynamic>;
+    return list
+        .map((e) => HostSnapshot.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  Future<void> saveSnapshots(List<HostSnapshot> snapshots) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _snapshotsKey,
+      jsonEncode(snapshots.map((s) => s.toJson()).toList()),
+    );
+  }
+
+  Future<OpsStats> loadOpsStats() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_opsStatsKey);
+    if (raw == null || raw.isEmpty) return const OpsStats();
+    return OpsStats.fromJson(
+      Map<String, dynamic>.from(jsonDecode(raw) as Map),
+    );
+  }
+
+  Future<void> saveOpsStats(OpsStats stats) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_opsStatsKey, jsonEncode(stats.toJson()));
   }
 
   /// Curated generic VPS management command presets.
