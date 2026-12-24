@@ -67,7 +67,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build apk --release
+      - run: flutter build apk --release --android-skip-build-dependency-validation
       - name: Rename APK
         run: |
           mkdir -p dist
