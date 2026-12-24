@@ -26,8 +26,23 @@ jobs:
         run: |
           mkdir -p dist /tmp/vps_pilot_dmg_stage
           cp -R build/macos/Build/Products/Release/vps_pilot.app "/tmp/vps_pilot_dmg_stage/VPS Pilot.app"
-          ln -s /Applications /tmp/vps_pilot_dmg_stage/Applications
-          hdiutil create -volname "VPS Pilot" -srcfolder /tmp/vps_pilot_dmg_stage -ov -format UDZO dist/VPS-Pilot-macOS.dmg
+          if brew install create-dmg && create-dmg \
+            --volname "VPS Pilot" \
+            --window-pos 260 180 \
+            --window-size 520 320 \
+            --icon-size 96 \
+            --icon "VPS Pilot.app" 145 145 \
+            --hide-extension "VPS Pilot.app" \
+            --app-drop-link 375 145 \
+            --no-internet-enable \
+            dist/VPS-Pilot-macOS.dmg \
+            /tmp/vps_pilot_dmg_stage; then
+            echo "Packaged styled DMG via create-dmg"
+          else
+            echo "Fallback to hdiutil"
+            ln -sf /Applications /tmp/vps_pilot_dmg_stage/Applications
+            hdiutil create -volname "VPS Pilot" -srcfolder /tmp/vps_pilot_dmg_stage -ov -format UDZO dist/VPS-Pilot-macOS.dmg
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
