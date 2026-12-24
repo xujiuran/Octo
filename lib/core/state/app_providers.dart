@@ -6,6 +6,7 @@ import '../models/quick_command.dart';
 import '../models/server_metrics.dart';
 import '../models/service_models.dart';
 import '../models/vps_host.dart';
+import '../services/update_service.dart';
 import '../ssh/ssh_pool.dart';
 import '../storage/app_storage.dart';
 
@@ -27,6 +28,18 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
 
 final settingsProvider =
     AsyncNotifierProvider<SettingsNotifier, AppSettings>(SettingsNotifier.new);
+
+class AvailableUpdateNotifier extends Notifier<ReleaseInfo?> {
+  @override
+  ReleaseInfo? build() => null;
+
+  void setRelease(ReleaseInfo? release) => state = release;
+}
+
+final availableUpdateProvider =
+    NotifierProvider<AvailableUpdateNotifier, ReleaseInfo?>(
+  AvailableUpdateNotifier.new,
+);
 
 final sshPoolProvider = Provider<SshPool>((ref) {
   final pool = SshPool();

@@ -3,7 +3,7 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
-  var closeToMenuBar: Bool = false
+  var closeToMenuBar: Bool = true
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return !closeToMenuBar
@@ -11,6 +11,7 @@ class AppDelegate: FlutterAppDelegate {
 
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
+      NSApp.activate(ignoringOtherApps: true)
       mainFlutterWindow?.makeKeyAndOrderFront(nil)
     }
     return true

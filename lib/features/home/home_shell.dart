@@ -51,46 +51,90 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   String _searchQuery = '';
   String? _lastAutoRefreshedHostId;
   Timer? _globalRefreshTimer;
+  Timer? _updatePollTimer;
   int _activeRefreshInterval = 0;
+  String? _lastNotifiedUpdateVersion;
+  bool _updatePollInitialized = false;
 
   bool get _isDesktop =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
-  bool _startupUpdateChecked = false;
-
   @override
   void initState() {
     super.initState();
-    StatusBarBridge.init(onRefreshRequested: _refreshAllHosts);
+    StatusBarBridge.init(
+      onRefreshRequested: _refreshAllHosts,
+      onOpenUpdateRequested: _openAvailableUpdateDialog,
+    );
   }
 
-  Future<void> _maybeSilentCheckUpdate(AppSettings settings) async {
-    if (_startupUpdateChecked || !settings.autoCheckUpdates) return;
-    _startupUpdateChecked = true;
-    final res = await UpdateService.checkForUpdates(settings.updateRepo);
-    if (!mounted || !res.hasUpdate || res.latest == null) return;
-    final latest = res.latest!;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(seconds: 8),
-        content: Text('发现新版本 v${latest.version}'),
-        action: SnackBarAction(
-          label: '查看更新',
-          onPressed: () {
-            if (!mounted) return;
-            showDialog<void>(
-              context: context,
-              builder: (_) => UpdateDialog(release: latest),
-            );
-          },
-        ),
-      ),
-    );
+  void _openAvailableUpdateDialog() {
+    if (!mounted) return;
+    final latest = ref.read(availableUpdateProvider);
+    if (latest != null) {
+      showDialog<void>(
+        context: context,
+        builder: (_) => UpdateDialog(release: latest),
+      );
+    } else {
+      setState(() => _section = _PrimarySection.settings);
+    }
+  }
+
+  void _ensureUpdatePolling(AppSettings settings) {
+    if (!settings.autoCheckUpdates) {
+      _updatePollTimer?.cancel();
+      _updatePollTimer = null;
+      _updatePollInitialized = false;
+      return;
+    }
+    if (_updatePollInitialized) return;
+    _updatePollInitialized = true;
+
+    _runSilentUpdateCheck(settings.updateRepo);
+    _updatePollTimer?.cancel();
+    _updatePollTimer = Timer.periodic(const Duration(hours: 6), (_) {
+      final current = ref.read(settingsProvider).value;
+      if (mounted && current != null && current.autoCheckUpdates) {
+        _runSilentUpdateCheck(current.updateRepo);
+      }
+    });
+  }
+
+  Future<void> _runSilentUpdateCheck(String repo) async {
+    final res = await UpdateService.checkForUpdates(repo);
+    if (!mounted) return;
+    if (res.hasUpdate && res.latest != null) {
+      final latest = res.latest!;
+      ref.read(availableUpdateProvider.notifier).setRelease(latest);
+      if (_lastNotifiedUpdateVersion != latest.version) {
+        _lastNotifiedUpdateVersion = latest.version;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 8),
+            content: Text('发现新版本 v${latest.version}'),
+            action: SnackBarAction(
+              label: '查看更新',
+              onPressed: () {
+                if (!mounted) return;
+                showDialog<void>(
+                  context: context,
+                  builder: (_) => UpdateDialog(release: latest),
+                );
+              },
+            ),
+          ),
+        );
+      }
+    } else if (res.error == null) {
+      ref.read(availableUpdateProvider.notifier).setRelease(null);
+    }
   }
 
   @override
   void dispose() {
     _globalRefreshTimer?.cancel();
+    _updatePollTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -119,6 +163,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     required AppSettings settings,
     required List<VpsHost> hosts,
     required Map<String, AsyncValue<ServerMetrics>> metricsMap,
+    String? updateVersion,
   }) {
     if (!Platform.isMacOS) return;
     var onlineCount = 0;
@@ -171,6 +216,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
       closeToMenuBar: settings.closeToMenuBar,
       title: title,
       hosts: summaries,
+      updateVersion: updateVersion,
     );
   }
 
@@ -323,6 +369,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final metricsMap = ref.watch(metricsMapProvider);
     final logs = ref.watch(executionLogsProvider);
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
+    final availableUpdate = ref.watch(availableUpdateProvider);
 
     ref.listen<AsyncValue<List<VpsHost>>>(hostsProvider, (_, next) {
       final list = next.value;
@@ -341,7 +388,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
 
     _syncGlobalRefreshTimer(settings.autoRefreshSeconds);
     if (ref.watch(settingsProvider).hasValue) {
-      _maybeSilentCheckUpdate(settings);
+      _ensureUpdatePolling(settings);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -349,6 +396,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           settings: settings,
           hosts: hosts,
           metricsMap: metricsMap,
+          updateVersion: availableUpdate?.version,
         );
       }
     });
@@ -641,6 +689,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                           : null,
                       dashboardSelected: _section == _PrimarySection.dashboard,
                       settingsSelected: _section == _PrimarySection.settings,
+                      updateVersionBadge: availableUpdate?.version,
                       metricsMap: metricsMap,
                       embeddedMobile: true,
                       onSelectDashboard: () {
@@ -690,6 +739,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                           : null,
                       dashboardSelected: _section == _PrimarySection.dashboard,
                       settingsSelected: _section == _PrimarySection.settings,
+                      updateVersionBadge: availableUpdate?.version,
                       metricsMap: metricsMap,
                       onSelectDashboard: () =>
                           setState(() => _section = _PrimarySection.dashboard),
@@ -903,6 +953,7 @@ class _OrbSidebar extends StatelessWidget {
     required this.onAdd,
     required this.onEdit,
     required this.onDelete,
+    this.updateVersionBadge,
     this.embeddedMobile = false,
   });
 
@@ -910,6 +961,7 @@ class _OrbSidebar extends StatelessWidget {
   final String? selectedId;
   final bool dashboardSelected;
   final bool settingsSelected;
+  final String? updateVersionBadge;
   final Map<String, AsyncValue<ServerMetrics>> metricsMap;
   final VoidCallback onSelectDashboard;
   final VoidCallback onSelectSettings;
@@ -1159,6 +1211,27 @@ class _OrbSidebar extends StatelessWidget {
                               : p.textSecondary,
                         ),
                       ),
+                      if (updateVersionBadge != null) ...[
+                        const Spacer(),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            'v$updateVersionBadge',
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

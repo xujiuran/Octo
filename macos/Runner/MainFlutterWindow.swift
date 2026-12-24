@@ -4,8 +4,10 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var statusItem: NSStatusItem?
   private var statusChannel: FlutterMethodChannel?
-  private var closeToMenuBar: Bool = false
+  private var menuBarEnabled: Bool = true
+  private var closeToMenuBar: Bool = true
   private var hostSummaries: [[String: Any]] = []
+  private var updateVersion: String = ""
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -49,12 +51,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         let hideOnClose = args["closeToMenuBar"] as? Bool ?? false
         let title = args["title"] as? String ?? ""
         let hosts = args["hosts"] as? [[String: Any]] ?? []
+        let updateVer = args["updateVersion"] as? String ?? ""
         DispatchQueue.main.async {
           self.applyStatusBarUpdate(
             enabled: enabled,
             closeToMenuBar: hideOnClose,
             title: title,
-            hosts: hosts
+            hosts: hosts,
+            updateVersion: updateVer
           )
         }
         result(nil)
@@ -68,13 +72,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     enabled: Bool,
     closeToMenuBar: Bool,
     title: String,
-    hosts: [[String: Any]]
+    hosts: [[String: Any]],
+    updateVersion: String
   ) {
-    self.closeToMenuBar = closeToMenuBar
+    self.menuBarEnabled = enabled
+    self.closeToMenuBar = enabled && closeToMenuBar
     if let appDelegate = NSApp.delegate as? AppDelegate {
-      appDelegate.closeToMenuBar = closeToMenuBar
+      appDelegate.closeToMenuBar = self.closeToMenuBar
     }
     self.hostSummaries = hosts
+    self.updateVersion = updateVersion
 
     if !enabled {
       if let item = statusItem {
@@ -110,6 +117,17 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
   private func rebuildMenu() {
     let menu = NSMenu()
+
+    if !updateVersion.isEmpty {
+      let updateItem = NSMenuItem(
+        title: "↑ 发现新版本 v\(updateVersion)（点击更新）",
+        action: #selector(openUpdateDialog),
+        keyEquivalent: ""
+      )
+      updateItem.target = self
+      menu.addItem(updateItem)
+      menu.addItem(NSMenuItem.separator())
+    }
 
     let header = NSMenuItem(title: "VPS Pilot 节点状态", action: nil, keyEquivalent: "")
     header.isEnabled = false
@@ -155,8 +173,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   }
 
   @objc private func showMainWindow() {
+    NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
     self.makeKeyAndOrderFront(nil)
+  }
+
+  @objc private func openUpdateDialog() {
+    showMainWindow()
+    statusChannel?.invokeMethod("openUpdate", arguments: nil)
   }
 
   @objc private func refreshAllHosts() {
@@ -168,8 +192,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if closeToMenuBar && statusItem != nil {
+    if menuBarEnabled && closeToMenuBar && statusItem != nil {
       self.orderOut(nil)
+      NSApp.setActivationPolicy(.accessory)
       return false
     }
     return true

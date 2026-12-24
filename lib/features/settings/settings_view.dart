@@ -53,11 +53,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     }
 
     if (res.hasUpdate && res.latest != null) {
+      ref.read(availableUpdateProvider.notifier).setRelease(res.latest);
       await showDialog<void>(
         context: context,
         builder: (_) => UpdateDialog(release: res.latest!),
       );
     } else {
+      ref.read(availableUpdateProvider.notifier).setRelease(null);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -99,6 +101,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
+    final availableUpdate = ref.watch(availableUpdateProvider);
     final watchedServices = ref.watch(watchedServicesProvider).value ??
         AppStorage.defaultWatchedServices;
 
@@ -118,6 +121,50 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           '管理外观主题、系统状态栏、监控刷新策略与本地数据备份',
           style: TextStyle(fontSize: 12, color: p.textMuted),
         ),
+        if (availableUpdate != null) ...[
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: p.accentSoft,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.accent.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.system_update_alt, size: 17, color: p.accent),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '发现新版本 v${availableUpdate.version}',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        '当前版本 v${UpdateService.currentVersion}，点击查看更新日志并下载安装包',
+                        style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                FilledButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => UpdateDialog(release: availableUpdate),
+                  ),
+                  child: const Text('立即更新'),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
 
         // 1. 外观与主题
@@ -158,7 +205,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       value: settings.enableMenuBar,
                       onChanged: (v) => ref
                           .read(settingsProvider.notifier)
-                          .updateSettings((s) => s.copyWith(enableMenuBar: v)),
+                          .updateSettings(
+                            (s) => s.copyWith(
+                              enableMenuBar: v,
+                              closeToMenuBar: v ? true : false,
+                            ),
+                          ),
                     ),
                   ),
                 ),
@@ -180,25 +232,27 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         .updateSettings((s) => s.copyWith(statusBarMode: mode)),
                   ),
                 ),
-                Divider(height: 1, color: p.border),
-                _SettingsRow(
-                  title: '关闭窗口时隐藏到状态栏',
-                  subtitle: '点击左上角红色关闭按钮时不退出应用，可从状态栏随时唤出',
-                  trailing: SizedBox(
-                    height: 28,
-                    child: FittedBox(
-                      child: Switch(
-                        value: settings.closeToMenuBar,
-                        onChanged: (v) => ref
-                            .read(settingsProvider.notifier)
-                            .updateSettings(
-                              (s) => s.copyWith(closeToMenuBar: v),
-                            ),
-                      ),
-                    ),
-                  ),
-                ),
               ],
+              Divider(height: 1, color: p.border),
+              _SettingsRow(
+                title: '关闭窗口时',
+                subtitle: '选择点击左上角关闭按钮后是常驻状态栏还是直接退出应用',
+                trailing: _InlineOptionPills<bool>(
+                  value: settings.enableMenuBar && settings.closeToMenuBar,
+                  options: const [
+                    (true, '保持在状态栏'),
+                    (false, '直接关闭'),
+                  ],
+                  onChanged: (keepInBar) => ref
+                      .read(settingsProvider.notifier)
+                      .updateSettings(
+                        (s) => s.copyWith(
+                          closeToMenuBar: keepInBar,
+                          enableMenuBar: keepInBar ? true : s.enableMenuBar,
+                        ),
+                      ),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 14),

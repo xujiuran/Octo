@@ -25,14 +25,21 @@ class StatusBarBridge {
 
   static bool _initialized = false;
   static VoidCallback? _onRefreshRequested;
+  static VoidCallback? _onOpenUpdateRequested;
 
-  static void init({required VoidCallback onRefreshRequested}) {
+  static void init({
+    required VoidCallback onRefreshRequested,
+    VoidCallback? onOpenUpdateRequested,
+  }) {
     _onRefreshRequested = onRefreshRequested;
+    _onOpenUpdateRequested = onOpenUpdateRequested;
     if (!Platform.isMacOS || _initialized) return;
     _initialized = true;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'refreshAll') {
         _onRefreshRequested?.call();
+      } else if (call.method == 'openUpdate') {
+        _onOpenUpdateRequested?.call();
       }
       return null;
     });
@@ -43,6 +50,7 @@ class StatusBarBridge {
     required bool closeToMenuBar,
     required String title,
     required List<StatusBarHostSummary> hosts,
+    String? updateVersion,
   }) async {
     if (!Platform.isMacOS) return;
     try {
@@ -51,6 +59,7 @@ class StatusBarBridge {
         'closeToMenuBar': closeToMenuBar,
         'title': title,
         'hosts': hosts.map((h) => h.toMap()).toList(),
+        'updateVersion': updateVersion ?? '',
       });
     } catch (_) {
       // Ignore if native side isn't attached (e.g. unit tests).
