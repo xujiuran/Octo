@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/app_settings.dart';
 import '../../core/services/update_service.dart';
+import '../../core/ssh/proxy_ssh_socket.dart';
 import '../../core/state/app_providers.dart';
 import '../../core/storage/app_storage.dart';
 import '../../core/theme/app_theme.dart';
@@ -26,6 +27,47 @@ class SettingsView extends ConsumerStatefulWidget {
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _checkingUpdate = false;
+
+  Future<void> _detectSystemProxy() async {
+    final detected = await ProxySshSocket.detectSystemProxy();
+    if (!mounted) return;
+    if (detected == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未检测到系统代理，可手动点击「修改地址」配置')),
+      );
+      return;
+    }
+    await ref.read(settingsProvider.notifier).updateSettings(
+          (s) => s.copyWith(
+            proxyMode: detected.mode,
+            proxyHost: detected.host,
+            proxyPort: detected.port,
+          ),
+        );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已自动启用 ${detected.mode.label} 代理：${detected.host}:${detected.port}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editProxyEndpoint(AppSettings settings) async {
+    final res = await showDialog<(String, int)>(
+      context: context,
+      builder: (_) => _EditProxyDialog(
+        initialHost: settings.proxyHost,
+        initialPort: settings.proxyPort,
+      ),
+    );
+    if (res != null) {
+      await ref.read(settingsProvider.notifier).updateSettings(
+            (s) => s.copyWith(proxyHost: res.$1, proxyPort: res.$2),
+          );
+    }
+  }
 
   Future<void> _editUpdateRepo(String current) async {
     final next = await showDialog<String>(
@@ -294,6 +336,68 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     .updateSettings((s) => s.copyWith(sshTimeoutSeconds: sec)),
               ),
             ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 3.5 SSH 代理（SOCKS5 / HTTP）
+        _SettingsSection(
+          title: 'SSH 代理（直连 22 端口超时兜底）',
+          trailingAction: TextButton.icon(
+            onPressed: _detectSystemProxy,
+            style: TextButton.styleFrom(
+              foregroundColor: p.accent,
+              minimumSize: const Size(0, 26),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            icon: const Icon(Icons.radar, size: 14),
+            label: const Text('自动检测本机代理', style: TextStyle(fontSize: 12)),
+          ),
+          children: [
+            _SettingsRow(
+              title: '代理协议',
+              subtitle: '不开 TUN 模式时，让 SSH 通过本地 Clash / 代理（如 127.0.0.1:7897）连接',
+              trailing: _InlineOptionPills<SshProxyMode>(
+                value: settings.proxyMode,
+                options: const [
+                  (SshProxyMode.none, '关闭'),
+                  (SshProxyMode.socks5, 'SOCKS5'),
+                  (SshProxyMode.http, 'HTTP'),
+                ],
+                onChanged: (mode) => ref
+                    .read(settingsProvider.notifier)
+                    .updateSettings((s) => s.copyWith(proxyMode: mode)),
+              ),
+            ),
+            if (settings.proxyMode != SshProxyMode.none) ...[
+              Divider(height: 1, color: p.border),
+              _SettingsRow(
+                title: '代理地址',
+                subtitle: '${settings.proxyHost}:${settings.proxyPort}',
+                trailing: OutlinedButton(
+                  onPressed: () => _editProxyEndpoint(settings),
+                  child: const Text('修改地址'),
+                ),
+              ),
+              Divider(height: 1, color: p.border),
+              _SettingsRow(
+                title: '内网 / Tailscale 自动直连',
+                subtitle: '100.64.x.x、192.168.x.x、10.x.x.x 等私有地址自动绕过代理',
+                trailing: SizedBox(
+                  height: 28,
+                  child: FittedBox(
+                    child: Switch(
+                      value: settings.proxyBypassPrivate,
+                      onChanged: (v) => ref
+                          .read(settingsProvider.notifier)
+                          .updateSettings(
+                            (s) => s.copyWith(proxyBypassPrivate: v),
+                          ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 14),
@@ -602,6 +706,127 @@ class _InlineOptionPills<T> extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+class _EditProxyDialog extends StatefulWidget {
+  const _EditProxyDialog({
+    required this.initialHost,
+    required this.initialPort,
+  });
+
+  final String initialHost;
+  final int initialPort;
+
+  @override
+  State<_EditProxyDialog> createState() => _EditProxyDialogState();
+}
+
+class _EditProxyDialogState extends State<_EditProxyDialog> {
+  late final TextEditingController _hostCtrl;
+  late final TextEditingController _portCtrl;
+  bool _testing = false;
+  bool? _reachable;
+
+  @override
+  void initState() {
+    super.initState();
+    _hostCtrl = TextEditingController(text: widget.initialHost);
+    _portCtrl = TextEditingController(text: widget.initialPort.toString());
+  }
+
+  @override
+  void dispose() {
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _test() async {
+    final host = _hostCtrl.text.trim();
+    final port = int.tryParse(_portCtrl.text.trim()) ?? 7897;
+    setState(() {
+      _testing = true;
+      _reachable = null;
+    });
+    final ok = await ProxySshSocket.testProxyReachable(host, port);
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _reachable = ok;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return AlertDialog(
+      title: const Text('配置本地 SSH 代理'),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: TextField(
+                    controller: _hostCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '代理地址',
+                      hintText: '127.0.0.1',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _portCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: '端口',
+                      hintText: '7897',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_reachable != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _reachable! ? '代理端口可连通' : '无法连接到该代理端口，请确认代理客户端已启动',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _reachable! ? p.success : p.danger,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: _testing ? null : _test,
+          child: Text(_testing ? '检测中...' : '测试连通'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final host = _hostCtrl.text.trim().isEmpty
+                ? '127.0.0.1'
+                : _hostCtrl.text.trim();
+            final port = int.tryParse(_portCtrl.text.trim()) ?? 7897;
+            Navigator.of(context).pop((host, port));
+          },
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

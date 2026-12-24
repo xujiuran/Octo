@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../ssh/proxy_ssh_socket.dart';
+export '../ssh/proxy_ssh_socket.dart' show SshProxyMode;
+
 enum StatusBarDisplayMode {
   iconOnly('仅图标'),
   onlineCount('在线节点数'),
@@ -19,6 +22,10 @@ class AppSettings {
     this.sshTimeoutSeconds = 10,
     this.updateRepo = 'xujiuran/vps-pilot',
     this.autoCheckUpdates = true,
+    this.proxyMode = SshProxyMode.none,
+    this.proxyHost = '127.0.0.1',
+    this.proxyPort = 7897,
+    this.proxyBypassPrivate = true,
   });
 
   final ThemeMode themeMode;
@@ -34,6 +41,12 @@ class AppSettings {
   final String updateRepo;
   final bool autoCheckUpdates;
 
+  /// Optional local proxy for outbound SSH connections (e.g. Clash 127.0.0.1:7897).
+  final SshProxyMode proxyMode;
+  final String proxyHost;
+  final int proxyPort;
+  final bool proxyBypassPrivate;
+
   AppSettings copyWith({
     ThemeMode? themeMode,
     bool? enableMenuBar,
@@ -43,6 +56,10 @@ class AppSettings {
     int? sshTimeoutSeconds,
     String? updateRepo,
     bool? autoCheckUpdates,
+    SshProxyMode? proxyMode,
+    String? proxyHost,
+    int? proxyPort,
+    bool? proxyBypassPrivate,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -53,6 +70,10 @@ class AppSettings {
       sshTimeoutSeconds: sshTimeoutSeconds ?? this.sshTimeoutSeconds,
       updateRepo: updateRepo ?? this.updateRepo,
       autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
+      proxyMode: proxyMode ?? this.proxyMode,
+      proxyHost: proxyHost ?? this.proxyHost,
+      proxyPort: proxyPort ?? this.proxyPort,
+      proxyBypassPrivate: proxyBypassPrivate ?? this.proxyBypassPrivate,
     );
   }
 
@@ -65,6 +86,10 @@ class AppSettings {
         'sshTimeoutSeconds': sshTimeoutSeconds,
         'updateRepo': updateRepo,
         'autoCheckUpdates': autoCheckUpdates,
+        'proxyMode': proxyMode.name,
+        'proxyHost': proxyHost,
+        'proxyPort': proxyPort,
+        'proxyBypassPrivate': proxyBypassPrivate,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -83,6 +108,13 @@ class AppSettings {
       sshTimeoutSeconds: (json['sshTimeoutSeconds'] as num?)?.toInt() ?? 10,
       updateRepo: json['updateRepo'] as String? ?? 'xujiuran/vps-pilot',
       autoCheckUpdates: json['autoCheckUpdates'] as bool? ?? true,
+      proxyMode: SshProxyMode.values.firstWhere(
+        (e) => e.name == json['proxyMode'],
+        orElse: () => SshProxyMode.none,
+      ),
+      proxyHost: json['proxyHost'] as String? ?? '127.0.0.1',
+      proxyPort: (json['proxyPort'] as num?)?.toInt() ?? 7897,
+      proxyBypassPrivate: json['proxyBypassPrivate'] as bool? ?? true,
     );
   }
 }

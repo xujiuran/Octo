@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/app_settings.dart';
+import '../models/port_forward_rule.dart';
 import '../models/quick_command.dart';
 import '../models/vps_host.dart';
 
@@ -18,6 +19,7 @@ class AppStorage {
   static const _paramMemoryKey = 'vps_pilot_param_memory_v1';
   static const _watchedServicesKey = 'vps_pilot_watched_services_v1';
   static const _settingsKey = 'vps_pilot_settings_v1';
+  static const _portForwardsKey = 'vps_pilot_port_forwards_v1';
   static const _secretPrefix = 'vps_pilot_secret_';
 
   static const List<String> defaultWatchedServices = [
@@ -96,7 +98,7 @@ class AppStorage {
         .map((e) => QuickCommand.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
 
-    // One-time seamless migration to inject commands extracted from work-problem
+    // One-time seamless migration to inject curated default commands
     // while preserving any custom commands the user already created.
     if (prefs.getBool(_workPresetsMigratedKey) != true) {
       final userCustom =
@@ -184,32 +186,56 @@ class AppStorage {
     await prefs.setString(_settingsKey, jsonEncode(settings.toJson()));
   }
 
-  /// Curated commands extracted from ~/Documents/work-problem manuals & scripts.
+  Future<List<PortForwardRule>> loadPortForwards() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_portForwardsKey);
+    if (raw == null || raw.isEmpty) {
+      final defaults = PortForwardRule.defaultPresets();
+      await savePortForwards(defaults);
+      return defaults;
+    }
+    final list = jsonDecode(raw) as List<dynamic>;
+    return list
+        .map(
+          (e) => PortForwardRule.fromJson(Map<String, dynamic>.from(e as Map)),
+        )
+        .toList();
+  }
+
+  Future<void> savePortForwards(List<PortForwardRule> rules) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _portForwardsKey,
+      jsonEncode(rules.map((r) => r.toJson()).toList()),
+    );
+  }
+
+  /// Curated generic VPS management command presets.
   static List<QuickCommand> defaultPresetCommands() => const [
-        // ── 博客与新闻 ──────────────────────────────────────────
+        // ── 博客与站点 ──────────────────────────────────────────
         QuickCommand(
           id: 'work-blog-deploy',
-          title: '发布 Astro 博客',
-          description: '拉取 tomato.astro、Docker 构建、备份并发布（保留 clash.yaml）',
+          title: '发布静态博客',
+          description: '执行站点构建与发布脚本',
           category: CommandCategory.blog,
-          command: 'bash /home/ubuntu/deploy-blog.sh',
+          command: 'bash {{脚本路径:~/deploy-blog.sh}}',
           pinned: true,
         ),
         QuickCommand(
           id: 'work-news-update',
-          title: '更新新闻 API (tomato.news)',
-          description: '拉取最新仓库代码并重新构建启动 tomato-news 容器',
+          title: '更新站点容器 (Git + Compose)',
+          description: '拉取最新仓库代码并重新构建启动 Docker Compose 服务',
           category: CommandCategory.blog,
-          workingDir: '/opt/tomato-news',
+          workingDir: '{{项目目录:/opt/my-app}}',
           command: 'sudo git pull && sudo docker compose up -d --build',
           pinned: true,
         ),
         QuickCommand(
           id: 'work-news-restart',
-          title: '重启新闻 API 容器',
-          description: '更新知乎 Cookie (.env) 后重启 tomato-news',
+          title: '重启站点容器',
+          description: '修改 .env 或配置后重启 Docker Compose 服务',
           category: CommandCategory.blog,
-          workingDir: '/opt/tomato-news',
+          workingDir: '{{项目目录:/opt/my-app}}',
           command: 'sudo docker compose restart',
         ),
         QuickCommand(
@@ -225,44 +251,44 @@ class AppStorage {
         QuickCommand(
           id: 'work-selfhosted-status',
           title: '自建服务状态与内存',
-          description: '查看 /opt/selfhosted（Glance/Kuma/Miniflux/RSSHub）状态与占用',
+          description: '查看 Docker Compose 自建服务运行状态与资源占用',
           category: CommandCategory.docker,
-          workingDir: '/opt/selfhosted',
+          workingDir: '{{项目目录:/opt/selfhosted}}',
           command: 'docker compose ps && echo "---" && docker stats --no-stream',
           pinned: true,
         ),
         QuickCommand(
           id: 'work-selfhosted-restart',
           title: '重启自建服务容器',
-          description: '重启 /opt/selfhosted 下指定服务（glance / uptime-kuma / miniflux / rsshub）',
+          description: '重启 Docker Compose 下的指定服务容器',
           category: CommandCategory.docker,
-          workingDir: '/opt/selfhosted',
+          workingDir: '{{项目目录:/opt/selfhosted}}',
           command: 'docker compose restart {{服务名:glance}}',
         ),
         QuickCommand(
           id: 'work-selfhosted-backup',
           title: '备份自建服务数据',
-          description: '打包 /opt/selfhosted 数据与配置到 /tmp/selfhosted-backup-*.tar.gz',
+          description: '打包服务目录与 docker-compose.yml 到 /tmp 备份包',
           category: CommandCategory.docker,
           command:
-              'sudo tar -czf /tmp/selfhosted-backup-\$(date +%Y%m%d).tar.gz /opt/selfhosted/data /opt/selfhosted/glance/glance.yml /opt/selfhosted/docker-compose.yml && ls -lh /tmp/selfhosted-backup-\$(date +%Y%m%d).tar.gz',
+              'sudo tar -czf /tmp/selfhosted-backup-\$(date +%Y%m%d).tar.gz {{备份目录:/opt/selfhosted}} && ls -lh /tmp/selfhosted-backup-\$(date +%Y%m%d).tar.gz',
         ),
         QuickCommand(
           id: 'work-docker-logs',
           title: '查看容器最新日志',
           description: '查看指定 Docker 容器最近 N 行日志',
           category: CommandCategory.docker,
-          command: 'docker logs --tail {{行数:100}} {{容器名:tomato-news}}',
+          command: 'docker logs --tail {{行数:100}} {{容器名:nginx}}',
         ),
 
         // ── 代理与网络 ──────────────────────────────────────────
         QuickCommand(
           id: 'work-proxy-check',
           title: '代理核心服务一键巡检',
-          description: '检查 x-ui / hysteria-server / clash-converter / cf-probe 状态',
+          description: '检查常用代理与网络服务运行状态',
           category: CommandCategory.proxy,
           command:
-              'for s in x-ui hysteria-server clash-converter cf-probe; do printf "%-18s %s\\n" "\$s" "\$(systemctl is-active \$s 2>/dev/null || echo not-found)"; done',
+              'for s in x-ui hysteria-server sing-box xray caddy nginx; do printf "%-18s %s\\n" "\$s" "\$(systemctl is-active \$s 2>/dev/null || echo not-found)"; done',
           pinned: true,
         ),
         QuickCommand(
@@ -276,18 +302,18 @@ class AppStorage {
         ),
         QuickCommand(
           id: 'work-clash-validate',
-          title: '校验 clash.yaml 语法',
-          description: '修改 /var/www/astro-blog/clash.yaml 后校验 YAML 合法性',
+          title: '校验 YAML 配置文件语法',
+          description: '校验指定 YAML 配置文件格式是否合法',
           category: CommandCategory.proxy,
           command:
-              'python3 -c "import yaml;yaml.safe_load(open(\'/var/www/astro-blog/clash.yaml\'));print(\'OK: clash.yaml valid\')"',
+              'python3 -c "import yaml;yaml.safe_load(open(\'{{YAML路径:/etc/clash/config.yaml}}\'));print(\'OK: yaml valid\')"',
         ),
         QuickCommand(
           id: 'work-ports-check',
-          title: '检查关键监听端口',
-          description: '查看 443 / 80 / 2096 / 8388 / 3000 / 900x 端口监听与进程',
+          title: '检查监听端口与进程',
+          description: '列出当前主机所有 TCP 监听端口及对应进程',
           category: CommandCategory.proxy,
-          command: 'sudo ss -tlnp | grep -E ":443|:80|:2096|:8388|:3000|:900"',
+          command: 'sudo ss -tlnp',
         ),
         QuickCommand(
           id: 'work-tailscale-status',

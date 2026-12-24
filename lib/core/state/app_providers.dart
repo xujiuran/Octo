@@ -2,12 +2,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/app_settings.dart';
+import '../models/port_forward_rule.dart';
 import '../models/quick_command.dart';
 import '../models/server_metrics.dart';
 import '../models/service_models.dart';
 import '../models/vps_host.dart';
 import '../services/update_service.dart';
+import '../ssh/proxy_ssh_socket.dart';
 import '../ssh/ssh_pool.dart';
+import '../ssh/tunnel_manager.dart';
 import '../storage/app_storage.dart';
 
 final appStorageProvider = Provider<AppStorage>((ref) => AppStorage());
@@ -43,9 +46,157 @@ final availableUpdateProvider =
 
 final sshPoolProvider = Provider<SshPool>((ref) {
   final pool = SshPool();
+  void applySettings(AppSettings s) {
+    pool.updateNetworkConfig(
+      proxy: SshProxyConfig(
+        mode: s.proxyMode,
+        host: s.proxyHost,
+        port: s.proxyPort,
+        bypassPrivate: s.proxyBypassPrivate,
+      ),
+      timeout: Duration(seconds: s.sshTimeoutSeconds),
+    );
+  }
+
+  final initial = ref.read(settingsProvider).value;
+  if (initial != null) applySettings(initial);
+
+  ref.listen<AsyncValue<AppSettings>>(settingsProvider, (_, next) {
+    final s = next.value;
+    if (s != null) applySettings(s);
+  });
+
   ref.onDispose(pool.disconnectAll);
   return pool;
 });
+
+final tunnelManagerProvider = Provider<TunnelManager>((ref) {
+  final manager = TunnelManager();
+  ref.onDispose(() {
+    manager.stopAll();
+  });
+  return manager;
+});
+
+class PortForwardsNotifier extends AsyncNotifier<List<PortForwardRule>> {
+  @override
+  Future<List<PortForwardRule>> build() async {
+    return ref.read(appStorageProvider).loadPortForwards();
+  }
+
+  Future<void> upsertRule(PortForwardRule rule) async {
+    final storage = ref.read(appStorageProvider);
+    final current = [...(state.value ?? const <PortForwardRule>[])];
+    final idx = current.indexWhere((r) => r.id == rule.id);
+    if (idx >= 0) {
+      current[idx] = rule;
+    } else {
+      current.insert(0, rule);
+    }
+    await storage.savePortForwards(current);
+    state = AsyncData(current);
+  }
+
+  Future<void> deleteRule(String id) async {
+    await ref.read(tunnelStatesProvider.notifier).stopTunnel(id);
+    final storage = ref.read(appStorageProvider);
+    final current = (state.value ?? const <PortForwardRule>[])
+        .where((r) => r.id != id)
+        .toList();
+    await storage.savePortForwards(current);
+    state = AsyncData(current);
+  }
+}
+
+final portForwardsProvider =
+    AsyncNotifierProvider<PortForwardsNotifier, List<PortForwardRule>>(
+  PortForwardsNotifier.new,
+);
+
+class TunnelStatesNotifier extends Notifier<Map<String, TunnelRuntimeState>> {
+  @override
+  Map<String, TunnelRuntimeState> build() => const {};
+
+  void _update(
+    String ruleId,
+    TunnelRuntimeState Function(TunnelRuntimeState current) updater,
+  ) {
+    final cur = state[ruleId] ?? const TunnelRuntimeState();
+    state = {...state, ruleId: updater(cur)};
+  }
+
+  Future<void> startTunnel(PortForwardRule rule, VpsHost host) async {
+    _update(
+      rule.id,
+      (s) => s.copyWith(isStarting: true, hostId: host.id, clearError: true),
+    );
+    try {
+      final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
+      final pool = ref.read(sshPoolProvider);
+      final boundPort = await ref.read(tunnelManagerProvider).start(
+            rule: rule,
+            host: host,
+            secret: secret,
+            sshPool: pool,
+            onConnectionCountChanged: (count) {
+              _update(rule.id, (s) => s.copyWith(activeConnections: count));
+            },
+            onRuntimeError: (err) {
+              _update(rule.id, (s) => s.copyWith(error: err));
+            },
+            onClosed: () {
+              _update(
+                rule.id,
+                (s) => s.copyWith(
+                  isRunning: false,
+                  isStarting: false,
+                  clearBoundPort: true,
+                  activeConnections: 0,
+                ),
+              );
+            },
+          );
+      _update(
+        rule.id,
+        (s) => s.copyWith(
+          isRunning: true,
+          isStarting: false,
+          hostId: host.id,
+          boundLocalPort: boundPort,
+          clearError: true,
+        ),
+      );
+    } catch (e) {
+      _update(
+        rule.id,
+        (s) => s.copyWith(
+          isRunning: false,
+          isStarting: false,
+          error: e.toString(),
+        ),
+      );
+    }
+  }
+
+  Future<void> stopTunnel(String ruleId) async {
+    await ref.read(tunnelManagerProvider).stop(ruleId);
+    _update(
+      ruleId,
+      (s) => s.copyWith(
+        isRunning: false,
+        isStarting: false,
+        clearBoundPort: true,
+        activeConnections: 0,
+        clearError: true,
+      ),
+    );
+  }
+}
+
+final tunnelStatesProvider =
+    NotifierProvider<TunnelStatesNotifier, Map<String, TunnelRuntimeState>>(
+  TunnelStatesNotifier.new,
+);
 
 class HostsNotifier extends AsyncNotifier<List<VpsHost>> {
   @override

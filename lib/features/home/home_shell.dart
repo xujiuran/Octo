@@ -25,6 +25,7 @@ import '../services/systemd_panel.dart';
 import '../settings/settings_view.dart';
 import '../settings/update_dialog.dart';
 import '../terminal/terminal_page.dart';
+import '../tunnels/tunnels_panel.dart';
 
 class _FocusSearchIntent extends Intent {
   const _FocusSearchIntent();
@@ -378,6 +379,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final selectedHostId = ref.watch(selectedHostIdProvider);
     final metricsMap = ref.watch(metricsMapProvider);
     final logs = ref.watch(executionLogsProvider);
+    final tunnelStates = ref.watch(tunnelStatesProvider);
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
     final availableUpdate = ref.watch(availableUpdateProvider);
 
@@ -422,6 +424,12 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final currentMetrics =
         currentHost == null ? null : metricsMap[currentHost.id];
     final dockerCount = currentMetrics?.value?.dockerRunning;
+    final activeHostId = currentHost?.id;
+    final activeTunnelCount = activeHostId == null
+        ? 0
+        : tunnelStates.values
+            .where((t) => t.isRunning && t.hostId == activeHostId)
+            .length;
 
     final hostScopedCommands = commands
         .where(
@@ -491,6 +499,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                   logs: logs,
                   selectedCategory: _selectedCategory,
                   dockerCount: dockerCount,
+                  activeTunnelCount: activeTunnelCount,
                   searchController: _searchCtrl,
                   searchFocus: _searchFocus,
                   searchQuery: _searchQuery,
@@ -589,6 +598,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                     _WorkbenchTabStrip(
                       activeTab: _workspaceTab,
                       dockerCount: dockerCount,
+                      activeTunnelCount: activeTunnelCount,
                       onTabChanged: (tab) {
                         setState(() => _workspaceTab = tab);
                         if (currentHost != null) {
@@ -618,10 +628,13 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                               host: currentHost,
                               onExecuted: (_) => _handlePanelExecuted(width),
                             )
-                          : SystemdPanel(
-                              host: currentHost,
-                              onExecuted: (_) => _handlePanelExecuted(width),
-                            ),
+                          : _workspaceTab == 2
+                              ? SystemdPanel(
+                                  host: currentHost,
+                                  onExecuted: (_) =>
+                                      _handlePanelExecuted(width),
+                                )
+                              : TunnelsPanel(host: currentHost),
                     ),
                   ],
                 ),
@@ -1309,6 +1322,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
     required this.logs,
     required this.selectedCategory,
     required this.dockerCount,
+    required this.activeTunnelCount,
     required this.searchController,
     required this.searchFocus,
     required this.searchQuery,
@@ -1335,6 +1349,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
   final List<ExecutionLogEntry> logs;
   final CommandCategory? selectedCategory;
   final int? dockerCount;
+  final int activeTunnelCount;
   final TextEditingController searchController;
   final FocusNode searchFocus;
   final String searchQuery;
@@ -1430,6 +1445,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
         _WorkbenchTabStrip(
           activeTab: 0,
           dockerCount: dockerCount,
+          activeTunnelCount: activeTunnelCount,
           onTabChanged: onTabChanged,
           onAddCommand: onAddCommand,
         ),
@@ -1700,12 +1716,14 @@ class _WorkbenchTabStrip extends StatelessWidget {
   const _WorkbenchTabStrip({
     required this.activeTab,
     required this.dockerCount,
+    required this.activeTunnelCount,
     required this.onTabChanged,
     required this.onAddCommand,
   });
 
   final int activeTab;
   final int? dockerCount;
+  final int activeTunnelCount;
   final ValueChanged<int> onTabChanged;
   final VoidCallback onAddCommand;
 
@@ -1735,6 +1753,14 @@ class _WorkbenchTabStrip extends StatelessWidget {
             label: '代理与服务',
             selected: activeTab == 2,
             onTap: () => onTabChanged(2),
+          ),
+          const SizedBox(width: 20),
+          _UnderlineTab(
+            label: activeTunnelCount > 0
+                ? '端口转发 ($activeTunnelCount)'
+                : '端口转发',
+            selected: activeTab == 3,
+            onTap: () => onTabChanged(3),
           ),
           const Spacer(),
           if (activeTab == 0)

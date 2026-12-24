@@ -8,6 +8,7 @@ import 'package:dartssh2/dartssh2.dart';
 import '../models/server_metrics.dart';
 import '../models/service_models.dart';
 import '../models/vps_host.dart';
+import 'proxy_ssh_socket.dart';
 
 class CommandExecutionResult {
   const CommandExecutionResult({
@@ -70,8 +71,25 @@ class SshPool {
   final Map<String, SSHClient> _clients = {};
   final Map<String, SshEndpoint> _activeEndpoints = {};
   final Map<String, Future<SSHClient>> _connecting = {};
+  SshProxyConfig _proxyConfig = const SshProxyConfig();
+  Duration _connectTimeout = const Duration(seconds: 10);
 
   static String stripAnsi(String input) => input.replaceAll(_ansiRegex, '');
+
+  SshProxyConfig get proxyConfig => _proxyConfig;
+
+  void updateNetworkConfig({
+    SshProxyConfig? proxy,
+    Duration? timeout,
+  }) {
+    if (timeout != null) {
+      _connectTimeout = timeout;
+    }
+    if (proxy != null && proxy != _proxyConfig) {
+      _proxyConfig = proxy;
+      disconnectAll();
+    }
+  }
 
   bool isConnected(String hostId) {
     final client = _clients[hostId];
@@ -109,8 +127,9 @@ class SshPool {
   Future<(SSHClient, SshEndpoint)> _connect(
     VpsHost host,
     HostSecret secret, {
-    Duration timeout = const Duration(seconds: 10),
+    Duration? timeout,
   }) async {
+    final effectiveTimeout = timeout ?? _connectTimeout;
     List<SSHKeyPair>? identities;
     if (host.authType == SshAuthType.privateKey) {
       String? pem = secret.privateKey;
@@ -141,10 +160,11 @@ class SshPool {
       SSHSocket? socket;
       SSHClient? client;
       try {
-        socket = await SSHSocket.connect(
+        socket = await ProxySshSocket.connect(
           ep.host,
           ep.port,
-          timeout: timeout,
+          proxy: _proxyConfig,
+          timeout: effectiveTimeout,
         );
         client = SSHClient(
           socket,

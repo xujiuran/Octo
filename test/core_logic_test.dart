@@ -1,8 +1,10 @@
 import 'package:test/test.dart';
+import 'package:vps_pilot/core/models/port_forward_rule.dart';
 import 'package:vps_pilot/core/models/quick_command.dart';
 import 'package:vps_pilot/core/models/service_models.dart';
 import 'package:vps_pilot/core/models/vps_host.dart';
 import 'package:vps_pilot/core/services/update_service.dart';
+import 'package:vps_pilot/core/ssh/proxy_ssh_socket.dart';
 import 'package:vps_pilot/core/ssh/ssh_pool.dart';
 import 'package:vps_pilot/core/utils/ssh_config_parser.dart';
 
@@ -51,7 +53,7 @@ Host blog-vps
 Host hk-proxy
   HostName proxy.example.com
   User root
-  IdentityFile "/Users/demo/My Keys/SSH Key Sept 24.key"
+  IdentityFile "/Users/demo/My Keys/id_custom.key"
 ''';
 
       final hosts = SshConfigParser.parseOpenSshConfig(raw);
@@ -65,7 +67,7 @@ Host hk-proxy
       expect(hosts[1].port, 22);
       expect(
         hosts[1].identityFilePath,
-        '/Users/demo/My Keys/SSH Key Sept 24.key',
+        '/Users/demo/My Keys/id_custom.key',
       );
     });
 
@@ -151,7 +153,7 @@ blog.example.com,198.51.100.10 ssh-rsa AAAA
         host: '1.2.3.4',
         port: 22,
         fallbackPorts: [2222, 22, 2022],
-        fallbackHost: '100.69.208.6',
+        fallbackHost: '100.64.0.10',
       );
       expect(
         host.candidateEndpoints().map((e) => e.label).toList(),
@@ -159,15 +161,45 @@ blog.example.com,198.51.100.10 ssh-rsa AAAA
           '1.2.3.4:22',
           '1.2.3.4:2222',
           '1.2.3.4:2022',
-          '100.69.208.6:22',
-          '100.69.208.6:2222',
-          '100.69.208.6:2022',
+          '100.64.0.10:22',
+          '100.64.0.10:2222',
+          '100.64.0.10:2022',
         ],
       );
 
       final roundTripped = VpsHost.fromJson(host.toJson());
       expect(roundTripped.fallbackPorts, [2222, 22, 2022]);
-      expect(roundTripped.fallbackHost, '100.69.208.6');
+      expect(roundTripped.fallbackHost, '100.64.0.10');
+    });
+  });
+
+  group('SSH Proxy & Port Forwarding', () {
+    test('identifies private LAN and Tailscale CGNAT hosts for proxy bypass',
+        () {
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('127.0.0.1'), isTrue);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('192.168.1.10'), isTrue);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('10.0.0.5'), isTrue);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('172.16.5.2'), isTrue);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('100.64.0.10'), isTrue);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('192.0.2.10'), isFalse);
+      expect(SshProxyConfig.isPrivateOrTailscaleHost('198.51.100.10'), isFalse);
+    });
+
+    test('formats PortForwardRule local URL and round-trips JSON', () {
+      const rule = PortForwardRule(
+        id: 'pf-1',
+        name: '3x-ui',
+        localPort: 2053,
+        remotePort: 2053,
+        useHttps: true,
+        path: 'panel',
+      );
+      expect(rule.localUrl, 'https://127.0.0.1:2053/panel');
+      final restored = PortForwardRule.fromJson(rule.toJson());
+      expect(restored.localPort, 2053);
+      expect(restored.remoteHost, '127.0.0.1');
+      expect(restored.useHttps, isTrue);
+      expect(restored.localUrl, 'https://127.0.0.1:2053/panel');
     });
   });
 }
