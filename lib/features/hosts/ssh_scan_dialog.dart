@@ -167,11 +167,12 @@ class _SshScanDialogState extends ConsumerState<SshScanDialog> {
   }
 
   Future<void> _pickAndScanSshConfig() async {
-    final res = await FilePicker.pickFiles(
+    final files = await FilePicker.pickFiles(
       dialogTitle: '选择 SSH Config 文件',
       type: FileType.any,
     );
-    final path = res?.files.single.path;
+    if (files.isEmpty) return;
+    final path = files.first.path;
     if (path == null) return;
     try {
       final content = await File(path).readAsString();

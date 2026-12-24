@@ -123,8 +123,9 @@ class _HostEditorDialogState extends ConsumerState<HostEditorDialog> {
   }
 
   Future<void> _pickPrivateKeyFile() async {
-    final res = await FilePicker.pickFiles(type: FileType.any);
-    final path = res?.files.single.path;
+    final files = await FilePicker.pickFiles(type: FileType.any);
+    if (files.isEmpty) return;
+    final path = files.first.path;
     if (path == null) return;
     final content = await File(path).readAsString();
     if (!mounted) return;

@@ -45,7 +45,7 @@ class UpdateCheckResult {
 
 class UpdateService {
   /// Keep in sync with pubspec.yaml `version`.
-  static const String currentVersion = '1.2.0';
+  static const String currentVersion = '1.2.1';
 
   /// Compares two semantic version strings (e.g. `v1.2.0` vs `1.1.9`).
   static bool isNewerVersion(String latestRaw, String currentRaw) {

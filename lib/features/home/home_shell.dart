@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -267,11 +268,12 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   Future<void> _importJsonBundle() async {
-    final res = await FilePicker.pickFiles(
+    final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['json'],
     );
-    final path = res?.files.single.path;
+    if (files.isEmpty) return;
+    final path = files.first.path;
     if (path == null) return;
     try {
       final raw = await File(path).readAsString();
@@ -294,13 +296,13 @@ class _HomeShellState extends ConsumerState<HomeShell> {
         SshConfigParser.exportBundleJson(hosts: hosts, commands: cmds);
 
     if (_isDesktop) {
-      final savePath = await FilePicker.saveFile(
+      final savedUri = await FilePicker.saveFile(
         dialogTitle: '备份 VPS Pilot 配置（不含私钥密码）',
         fileName: 'vps-pilot-config.json',
+        bytes: Uint8List.fromList(utf8.encode(jsonStr)),
       );
-      if (savePath != null) {
-        await File(savePath).writeAsString(jsonStr);
-        _showSnack('配置已备份至 $savePath');
+      if (savedUri != null) {
+        _showSnack('配置已备份至 ${savedUri.toFilePath()}');
         return;
       }
     }
