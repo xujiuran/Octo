@@ -45,7 +45,7 @@ class UpdateCheckResult {
 
 class UpdateService {
   /// Keep in sync with pubspec.yaml `version`.
-  static const String currentVersion = '1.0.2';
+  static const String currentVersion = '1.0.3';
 
   /// Compares two semantic version strings (e.g. `v1.2.0` vs `1.1.9`).
   static bool isNewerVersion(String latestRaw, String currentRaw) {
@@ -225,6 +225,82 @@ class UpdateService {
       }
     }
     return Directory.systemTemp.path;
+  }
+
+  /// Formats byte size into human-readable MB/KB.
+  static String formatSize(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / 1024).toStringAsFixed(0)} KB';
+  }
+
+  /// Resolves the `.app` bundle path if currently running inside a macOS app
+  /// bundle outside of build directories (e.g. `/Applications/VPS Pilot.app`).
+  static String? _currentMacAppBundlePath() {
+    if (!Platform.isMacOS) return null;
+    final exe = Platform.resolvedExecutable;
+    final marker = '.app/Contents/MacOS/';
+    final idx = exe.indexOf(marker);
+    if (idx <= 0) return null;
+    final appPath = exe.substring(0, idx + 4);
+    if (appPath.contains('/build/macos/Build/Products/')) {
+      return null;
+    }
+    if (appPath.startsWith('/Volumes/')) {
+      return null;
+    }
+    return appPath;
+  }
+
+  /// Installs the downloaded package and automatically exits the current app.
+  /// On macOS, when running from an installed `.app` (e.g. `/Applications`),
+  /// spawns a detached shell helper that waits for exit, silently mounts the
+  /// DMG, replaces the `.app`, detaches the DMG, and relaunches the new version.
+  static Future<void> installAndRelaunch(String installerPath) async {
+    if (Platform.isMacOS && installerPath.toLowerCase().endsWith('.dmg')) {
+      final targetApp = _currentMacAppBundlePath();
+      if (targetApp != null) {
+        const script = r'''
+DMG="$1"
+TARGET_APP="$2"
+APP_PID="$3"
+MNT=$(mktemp -d /tmp/vps_pilot_update.XXXXXX)
+while kill -0 "$APP_PID" 2>/dev/null; do sleep 0.2; done
+if hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MNT"; then
+  SRC_APP=$(find "$MNT" -maxdepth 1 -name "*.app" -print -quit)
+  if [ -n "$SRC_APP" ]; then
+    rm -rf "$TARGET_APP"
+    ditto "$SRC_APP" "$TARGET_APP"
+    xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+    hdiutil detach "$MNT" -quiet 2>/dev/null || true
+    rmdir "$MNT" 2>/dev/null || true
+    open -a "$TARGET_APP"
+    exit 0
+  fi
+  hdiutil detach "$MNT" -quiet 2>/dev/null || true
+fi
+rmdir "$MNT" 2>/dev/null || true
+open "$DMG"
+''';
+        await Process.start(
+          '/bin/sh',
+          ['-c', script, '_', installerPath, targetApp, '$pid'],
+          mode: ProcessStartMode.detached,
+        );
+        exit(0);
+      }
+
+      // Fallback (e.g. running from dev build): open DMG and exit app cleanly.
+      await openPathOrUrl(installerPath);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      exit(0);
+    }
+
+    await openPathOrUrl(installerPath);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    exit(0);
   }
 
   /// Opens a local downloaded installer or an external URL using OS handlers.
