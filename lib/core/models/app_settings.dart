@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../ssh/proxy_ssh_socket.dart';
+import '../theme/app_theme.dart';
 export '../ssh/proxy_ssh_socket.dart' show SshProxyMode;
+export '../theme/app_theme.dart' show AppThemePreset;
 
 enum StatusBarDisplayMode {
   iconOnly('仅图标'),
@@ -15,6 +17,9 @@ enum StatusBarDisplayMode {
 class AppSettings {
   const AppSettings({
     this.themeMode = ThemeMode.system,
+    this.themePreset = AppThemePreset.glacierLight,
+    this.customBackgroundPath,
+    this.backgroundScrim = 0.36,
     this.enableMenuBar = true,
     this.statusBarMode = StatusBarDisplayMode.onlineCount,
     this.closeToMenuBar = true,
@@ -30,6 +35,11 @@ class AppSettings {
   });
 
   final ThemeMode themeMode;
+  final AppThemePreset themePreset;
+  final String? customBackgroundPath;
+
+  /// Dark scrim opacity over wallpaper (0.15 = vivid, 0.36 = balanced, 0.58 = subtle).
+  final double backgroundScrim;
   final bool enableMenuBar;
   final StatusBarDisplayMode statusBarMode;
   final bool closeToMenuBar;
@@ -51,6 +61,10 @@ class AppSettings {
 
   AppSettings copyWith({
     ThemeMode? themeMode,
+    AppThemePreset? themePreset,
+    String? customBackgroundPath,
+    bool clearCustomBackground = false,
+    double? backgroundScrim,
     bool? enableMenuBar,
     StatusBarDisplayMode? statusBarMode,
     bool? closeToMenuBar,
@@ -66,6 +80,11 @@ class AppSettings {
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
+      themePreset: themePreset ?? this.themePreset,
+      customBackgroundPath: clearCustomBackground
+          ? null
+          : (customBackgroundPath ?? this.customBackgroundPath),
+      backgroundScrim: backgroundScrim ?? this.backgroundScrim,
       enableMenuBar: enableMenuBar ?? this.enableMenuBar,
       statusBarMode: statusBarMode ?? this.statusBarMode,
       closeToMenuBar: closeToMenuBar ?? this.closeToMenuBar,
@@ -83,6 +102,10 @@ class AppSettings {
 
   Map<String, dynamic> toJson() => {
         'themeMode': themeMode.name,
+        'themePreset': themePreset.name,
+        if (customBackgroundPath != null && customBackgroundPath!.isNotEmpty)
+          'customBackgroundPath': customBackgroundPath,
+        'backgroundScrim': backgroundScrim,
         'enableMenuBar': enableMenuBar,
         'statusBarMode': statusBarMode.name,
         'closeToMenuBar': closeToMenuBar,
@@ -98,11 +121,31 @@ class AppSettings {
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
+    final parsedThemeMode = ThemeMode.values.firstWhere(
+      (e) => e.name == json['themeMode'],
+      orElse: () => ThemeMode.system,
+    );
+    final rawPreset = json['themePreset'] as String?;
+    final AppThemePreset resolvedPreset = switch (rawPreset) {
+      'glacierLight' => AppThemePreset.glacierLight,
+      'midnightSplit' => AppThemePreset.midnightSplit,
+      'deepSpaceDark' => AppThemePreset.deepSpaceDark,
+      'cyberNeon' || 'aurora' || 'matrix' || 'ember' =>
+        AppThemePreset.deepSpaceDark,
+      'classic' => parsedThemeMode == ThemeMode.dark
+          ? AppThemePreset.deepSpaceDark
+          : AppThemePreset.glacierLight,
+      _ => AppThemePreset.glacierLight,
+    };
+
     return AppSettings(
-      themeMode: ThemeMode.values.firstWhere(
-        (e) => e.name == json['themeMode'],
-        orElse: () => ThemeMode.system,
-      ),
+      themeMode: parsedThemeMode,
+      themePreset: resolvedPreset,
+      customBackgroundPath:
+          (json['customBackgroundPath'] as String?)?.trim().isEmpty == true
+              ? null
+              : (json['customBackgroundPath'] as String?)?.trim(),
+      backgroundScrim: (json['backgroundScrim'] as num?)?.toDouble() ?? 0.36,
       enableMenuBar: json['enableMenuBar'] as bool? ?? true,
       statusBarMode: StatusBarDisplayMode.values.firstWhere(
         (e) => e.name == json['statusBarMode'],

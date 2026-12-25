@@ -9,12 +9,12 @@ class LaunchAtLoginService {
   static const String macAgentLabel = 'dev.vpspilot.vpsPilot';
   static const String winRunKey =
       r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
-  static const String winValueName = 'VPS Pilot';
+  static const String winValueName = 'Octo';
 
   static bool get isSupported => Platform.isMacOS || Platform.isWindows;
 
   /// Resolves the macOS `.app` bundle path to launch at login.
-  /// Falls back to `/Applications/VPS Pilot.app` when running from a dev build.
+  /// Falls back to `/Applications/Octo.app` when running from a dev build.
   static String resolveMacAppPath([String? executablePath]) {
     final exe = executablePath ?? Platform.resolvedExecutable;
     const marker = '.app/Contents/MacOS/';
@@ -26,7 +26,7 @@ class LaunchAtLoginService {
         return bundlePath;
       }
     }
-    return '/Applications/VPS Pilot.app';
+    return '/Applications/Octo.app';
   }
 
   static String? macPlistPath() {

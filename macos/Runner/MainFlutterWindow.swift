@@ -14,7 +14,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
-    self.title = "VPS Pilot"
+    self.title = "Octo"
     self.titleVisibility = .hidden
     self.titlebarAppearsTransparent = true
     self.styleMask.insert(.fullSizeContentView)
@@ -94,10 +94,15 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     if statusItem == nil {
       let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       if let button = item.button {
-        if #available(macOS 11.0, *) {
+        if let customImg = NSImage(named: NSImage.Name("MenuBarIcon")) {
+          customImg.size = NSSize(width: 18, height: 18)
+          customImg.isTemplate = true
+          button.image = customImg
+          button.imagePosition = .imageLeading
+        } else if #available(macOS 11.0, *) {
           let img = NSImage(
             systemSymbolName: "terminal.fill",
-            accessibilityDescription: "VPS Pilot"
+            accessibilityDescription: "Octo"
           )
           img?.isTemplate = true
           button.image = img
@@ -129,7 +134,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       menu.addItem(NSMenuItem.separator())
     }
 
-    let header = NSMenuItem(title: "VPS Pilot 节点状态", action: nil, keyEquivalent: "")
+    let header = NSMenuItem(title: "Octo 节点状态", action: nil, keyEquivalent: "")
     header.isEnabled = false
     menu.addItem(header)
 
@@ -165,7 +170,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
     menu.addItem(NSMenuItem.separator())
 
-    let quitItem = NSMenuItem(title: "退出 VPS Pilot", action: #selector(quitApp), keyEquivalent: "q")
+    let quitItem = NSMenuItem(title: "退出 Octo", action: #selector(quitApp), keyEquivalent: "q")
     quitItem.target = self
     menu.addItem(quitItem)
 

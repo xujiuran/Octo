@@ -1,4 +1,4 @@
-import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,19 +11,21 @@ import '../../core/theme/app_theme.dart';
 
 enum PetMood { idle, sleeping, working, fever, alert }
 
-class _PetSnapshot {
-  const _PetSnapshot({
+class _OctoBannerState {
+  const _OctoBannerState({
     required this.mood,
+    required this.sealLabel,
     required this.headline,
     required this.subline,
   });
 
   final PetMood mood;
+  final String sealLabel;
   final String headline;
   final String subline;
 }
 
-_PetSnapshot _evaluateMood({
+_OctoBannerState _evaluateOctoState({
   required List<VpsHost> hosts,
   required Map<String, AsyncValue<ServerMetrics>> metricsMap,
   required List<ExecutionLogEntry> logs,
@@ -31,24 +33,27 @@ _PetSnapshot _evaluateMood({
 }) {
   final runningCmd = logs.where((l) => l.isRunning).firstOrNull;
   if (runningCmd != null) {
-    return _PetSnapshot(
+    return _OctoBannerState(
       mood: PetMood.working,
-      headline: '正在全力执行「${runningCmd.commandTitle}」...',
-      subline: '戴好安全帽干活中 · 目标 ${runningCmd.hostName}',
+      sealLabel: '执行中',
+      headline: '正在执行「${runningCmd.commandTitle}」',
+      subline: '目标节点 ${runningCmd.hostName} · 实时回传标准输出',
     );
   }
   if (anySpeedTesting) {
-    return _PetSnapshot(
+    return const _OctoBannerState(
       mood: PetMood.working,
-      headline: '节点测速赛马进行中...',
-      subline: '正在实时采集延迟与吞吐，马上揭晓最快节点',
+      sealLabel: '测速中',
+      headline: '全节点延迟与吞吐测试进行中',
+      subline: '正在并发探测各节点链路延迟与出口带宽',
     );
   }
   if (hosts.isEmpty) {
-    return const _PetSnapshot(
+    return const _OctoBannerState(
       mood: PetMood.idle,
-      headline: '待命中 · 还没有发现 VPS 节点',
-      subline: '点右上角雷达图标一键扫描本机 SSH 配置吧',
+      sealLabel: '待命',
+      headline: '尚未添加 VPS 节点',
+      subline: '点击右上角扫描图标一键导入本机 SSH 配置，或手动添加主机',
     );
   }
 
@@ -71,34 +76,38 @@ _PetSnapshot _evaluateMood({
   }
 
   if (offlineHosts.isNotEmpty) {
-    return _PetSnapshot(
+    return _OctoBannerState(
       mood: PetMood.alert,
-      headline: '${offlineHosts.join("、")} 失联了！',
-      subline: '检查端口/代理设置，或在卡片上点「修改配置」排查',
+      sealLabel: '$onlineCount/${hosts.length} 在线',
+      headline: '${offlineHosts.join("、")} 暂时无法连接',
+      subline: '建议检查 SSH 端口、网络代理或点击卡片「修改配置」排查',
     );
   }
   if (feverHosts.isNotEmpty) {
-    return _PetSnapshot(
+    return _OctoBannerState(
       mood: PetMood.fever,
-      headline: '${feverHosts.join("、")} 有点发烧（负载偏高）',
-      subline: 'CPU 或内存占用超过警戒线，建议去工作台看看 Top 进程',
+      sealLabel: '负载偏高',
+      headline: '${feverHosts.join("、")} 资源占用超过警戒线',
+      subline: 'CPU 或内存处于高水位，建议进入工作台查看 Top 进程与容器',
     );
   }
   if (onlineCount == 0) {
-    return _PetSnapshot(
+    return _OctoBannerState(
       mood: PetMood.idle,
-      headline: '已就绪 · 共守候 ${hosts.length} 台节点',
-      subline: '点「刷新全部」或切换「拓扑与赛马」看看节点状态',
+      sealLabel: '已就位',
+      headline: 'Octo 已就位 · 共托管 ${hosts.length} 台节点',
+      subline: '点击「刷新全部」获取实时指标，或切换「拓扑与赛马」测试链路',
     );
   }
-  return _PetSnapshot(
+  return _OctoBannerState(
     mood: PetMood.sleeping,
-    headline: '全部 $onlineCount 台节点风平浪静 · 摸鱼打盹中 zzZ',
-    subline: 'CPU 与内存水位健康，适合安心做实验',
+    sealLabel: '$onlineCount/${hosts.length} 在线',
+    headline: '全部 $onlineCount 台节点平稳运行中',
+    subline: 'CPU 与内存水位健康 · 适合开展部署、隧道转发与压测实验',
   );
 }
 
-/// Full horizontal Cyber Ops Companion banner for the Fleet Dashboard.
+/// Restrained, crisp Octo Companion Banner for the Fleet Dashboard.
 class CyberPetBanner extends ConsumerWidget {
   const CyberPetBanner({
     super.key,
@@ -118,14 +127,14 @@ class CyberPetBanner extends ConsumerWidget {
     final speedMap = ref.watch(speedMapProvider);
     final anySpeed = isRacing || speedMap.values.any((v) => v.isLoading);
 
-    final state = _evaluateMood(
+    final state = _evaluateOctoState(
       hosts: hosts,
       metricsMap: metricsMap,
       logs: logs,
       anySpeedTesting: anySpeed,
     );
 
-    final accentColor = switch (state.mood) {
+    final sealColor = switch (state.mood) {
       PetMood.sleeping => p.success,
       PetMood.working => p.accent,
       PetMood.fever => p.warning,
@@ -133,41 +142,79 @@ class CyberPetBanner extends ConsumerWidget {
       PetMood.idle => p.textSecondary,
     };
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+    final inner = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(11),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: state.mood == PetMood.alert || state.mood == PetMood.fever
-              ? accentColor.withValues(alpha: 0.45)
+              ? sealColor.withValues(alpha: 0.45)
               : p.border,
         ),
+        boxShadow: p.isDarkWorkspace
+            ? null
+            : [
+                BoxShadow(
+                  color: const Color(0xFF0F172A).withValues(alpha: 0.035),
+                  blurRadius: 8,
+                  offset: const Offset(0, 2),
+                ),
+              ],
       ),
       child: Row(
         children: [
           CyberPetAvatar(mood: state.mood, size: 42),
-          const SizedBox(width: 12),
+          const SizedBox(width: 13),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  state.headline,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
-                  ),
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: sealColor.withValues(alpha: 0.11),
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(
+                          color: sealColor.withValues(alpha: 0.28),
+                        ),
+                      ),
+                      child: Text(
+                        state.sealLabel,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: sealColor,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        state.headline,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                          letterSpacing: -0.15,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 3),
                 Text(
                   state.subline,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
                 ),
               ],
             ),
@@ -185,17 +232,26 @@ class CyberPetBanner extends ConsumerWidget {
               _StatBadge(
                 label: '少敲命令',
                 value: '${stats.linesSaved} 行',
-                color: p.success,
+                color: p.secondaryAccent,
               ),
               if (stats.snapshotsTaken > 0)
                 _StatBadge(
                   label: '快照',
                   value: '${stats.snapshotsTaken}',
-                  color: p.textSecondary,
+                  color: p.success,
                 ),
             ],
           ),
         ],
+      ),
+    );
+
+    if (!p.hasGlassWallpaper) return inner;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: inner,
       ),
     );
   }
@@ -216,23 +272,24 @@ class _StatBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.palette;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
       decoration: BoxDecoration(
         color: p.surfaceSubtle,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(7),
         border: Border.all(color: p.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(label, style: TextStyle(fontSize: 10.5, color: p.textMuted)),
-          const SizedBox(width: 5),
+          Text(label, style: TextStyle(fontSize: 11, color: p.textMuted)),
+          const SizedBox(width: 6),
           Text(
             value,
             style: TextStyle(
               fontFamily: 'monospace',
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              fontFeatures: const [FontFeature.tabularFigures()],
               color: color,
             ),
           ),
@@ -242,224 +299,69 @@ class _StatBadge extends StatelessWidget {
   }
 }
 
-/// Animated geometric cyber-core pet rendered with CustomPainter.
-class CyberPetAvatar extends StatefulWidget {
+/// Crisp Octo mascot badge with live mood status indicator.
+class CyberPetAvatar extends StatelessWidget {
   const CyberPetAvatar({
     super.key,
     required this.mood,
-    this.size = 40,
+    this.size = 42,
+    this.paletteOverride,
   });
 
   final PetMood mood;
   final double size;
-
-  @override
-  State<CyberPetAvatar> createState() => _CyberPetAvatarState();
-}
-
-class _CyberPetAvatarState extends State<CyberPetAvatar>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2200),
-    )..repeat();
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
+  final AppColors? paletteOverride;
 
   @override
   Widget build(BuildContext context) {
-    final p = context.palette;
-    return SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: AnimatedBuilder(
-        animation: _ctrl,
-        builder: (_, __) => CustomPaint(
-          painter: _CyberPetPainter(
-            mood: widget.mood,
-            t: _ctrl.value,
-            palette: p,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CyberPetPainter extends CustomPainter {
-  _CyberPetPainter({
-    required this.mood,
-    required this.t,
-    required this.palette,
-  });
-
-  final PetMood mood;
-  final double t;
-  final AppColors palette;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final bob = math.sin(t * math.pi * 2) * (mood == PetMood.working ? 2.2 : 1.1);
-
-    final bodyColor = switch (mood) {
-      PetMood.sleeping => palette.success,
-      PetMood.working => palette.accent,
-      PetMood.fever => palette.warning,
-      PetMood.alert => palette.danger,
-      PetMood.idle => palette.textSecondary,
+    final p = paletteOverride ?? context.palette;
+    final dotColor = switch (mood) {
+      PetMood.sleeping => p.success,
+      PetMood.working => p.accent,
+      PetMood.fever => p.warning,
+      PetMood.alert => p.danger,
+      PetMood.idle => p.textMuted,
     };
 
-    // Soft halo background
-    final bgPaint = Paint()..color = bodyColor.withValues(alpha: 0.13);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(1, 1, w - 2, h - 2),
-        Radius.circular(w * 0.28),
-      ),
-      bgPaint,
-    );
-
-    // Subtle border
-    final borderPaint = Paint()
-      ..color = bodyColor.withValues(alpha: 0.35)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.2;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(1, 1, w - 2, h - 2),
-        Radius.circular(w * 0.28),
-      ),
-      borderPaint,
-    );
-
-    // Core head (rounded square visor)
-    final headRect = Rect.fromCenter(
-      center: Offset(w * 0.5, h * 0.54 + bob),
-      width: w * 0.62,
-      height: h * 0.48,
-    );
-    final headPaint = Paint()..color = palette.consoleBg;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(headRect, Radius.circular(w * 0.14)),
-      headPaint,
-    );
-
-    // Antenna
-    final antPaint = Paint()
-      ..color = bodyColor
-      ..strokeWidth = 1.8
-      ..strokeCap = StrokeCap.round;
-    final antBase = Offset(w * 0.5, headRect.top);
-    final antTip = Offset(w * 0.5, headRect.top - h * 0.13);
-    canvas.drawLine(antBase, antTip, antPaint);
-    canvas.drawCircle(antTip, 2.2, Paint()..color = bodyColor);
-
-    // Eyes / expression inside visor
-    final eyePaint = Paint()
-      ..color = bodyColor
-      ..strokeWidth = 2.0
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
-    final fillEye = Paint()..color = bodyColor;
-
-    final leftX = headRect.left + headRect.width * 0.3;
-    final rightX = headRect.right - headRect.width * 0.3;
-    final eyeY = headRect.center.dy;
-
-    switch (mood) {
-      case PetMood.sleeping:
-        // Closed calm arc eyes (u u)
-        canvas.drawLine(
-          Offset(leftX - 3, eyeY),
-          Offset(leftX + 3, eyeY),
-          eyePaint,
-        );
-        canvas.drawLine(
-          Offset(rightX - 3, eyeY),
-          Offset(rightX + 3, eyeY),
-          eyePaint,
-        );
-        // Floating z
-        final zAlpha = (0.35 + 0.65 * math.sin(t * math.pi)).clamp(0.0, 1.0);
-        final tp = TextPainter(
-          text: TextSpan(
-            text: 'z',
-            style: TextStyle(
-              fontSize: 9,
-              fontWeight: FontWeight.w700,
-              color: bodyColor.withValues(alpha: zAlpha),
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: p.surfaceSubtle,
+              borderRadius: BorderRadius.circular(size * 0.25),
+              border: Border.all(color: p.border),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(size * 0.23),
+              child: Image.asset(
+                'assets/icon/app_icon.png',
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+              ),
             ),
           ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        tp.paint(canvas, Offset(w * 0.72, h * 0.08 - t * 3));
-      case PetMood.working:
-        // Bright focused > < eyes
-        canvas.drawCircle(Offset(leftX, eyeY), 2.3, fillEye);
-        canvas.drawCircle(Offset(rightX, eyeY), 2.3, fillEye);
-        // Busy spark dot orbiting
-        final sparkX = w * 0.5 + math.cos(t * math.pi * 2) * (w * 0.34);
-        final sparkY = h * 0.22 + math.sin(t * math.pi * 2) * 2.5;
-        canvas.drawCircle(Offset(sparkX, sparkY), 2.0, fillEye);
-      case PetMood.fever:
-        // Worried eyes + sweat drop
-        canvas.drawCircle(Offset(leftX, eyeY), 2.2, fillEye);
-        canvas.drawCircle(Offset(rightX, eyeY), 2.2, fillEye);
-        canvas.drawCircle(
-          Offset(headRect.right - 2, headRect.top + 3 + t * 3),
-          1.9,
-          Paint()..color = palette.accent,
-        );
-      case PetMood.alert:
-        // X X alert eyes
-        for (final cx in [leftX, rightX]) {
-          canvas.drawLine(
-            Offset(cx - 2.5, eyeY - 2.5),
-            Offset(cx + 2.5, eyeY + 2.5),
-            eyePaint,
-          );
-          canvas.drawLine(
-            Offset(cx + 2.5, eyeY - 2.5),
-            Offset(cx - 2.5, eyeY + 2.5),
-            eyePaint,
-          );
-        }
-      case PetMood.idle:
-        // Blink occasionally
-        final blinking = t > 0.90 && t < 0.96;
-        if (blinking) {
-          canvas.drawLine(
-            Offset(leftX - 2.5, eyeY),
-            Offset(leftX + 2.5, eyeY),
-            eyePaint,
-          );
-          canvas.drawLine(
-            Offset(rightX - 2.5, eyeY),
-            Offset(rightX + 2.5, eyeY),
-            eyePaint,
-          );
-        } else {
-          canvas.drawCircle(Offset(leftX, eyeY), 2.1, fillEye);
-          canvas.drawCircle(Offset(rightX, eyeY), 2.1, fillEye);
-        }
-    }
+          Positioned(
+            right: -2,
+            bottom: -2,
+            child: Container(
+              width: 11,
+              height: 11,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+                border: Border.all(color: p.surface, width: 2),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
-
-  @override
-  bool shouldRepaint(covariant _CyberPetPainter oldDelegate) =>
-      oldDelegate.t != t ||
-      oldDelegate.mood != mood ||
-      oldDelegate.palette != palette;
 }

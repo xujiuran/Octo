@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -53,6 +54,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
   _PrimarySection _section = _PrimarySection.dashboard;
   int _workspaceTab = 0; // 0: 全部指令, 1: Docker, 2: 代理与服务
   int _mobileTab = 0;
+  bool _sidebarCollapsed = false;
   bool _bottomConsoleOpen = false;
   String _searchQuery = '';
   String? _lastAutoRefreshedHostId;
@@ -305,8 +307,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
 
     if (_isDesktop) {
       final savedUri = await FilePicker.saveFile(
-        dialogTitle: '备份 VPS Pilot 配置（不含私钥密码）',
-        fileName: 'vps-pilot-config.json',
+        dialogTitle: '备份 Octo 配置（不含私钥密码）',
+        fileName: 'octo-config.json',
         bytes: Uint8List.fromList(utf8.encode(jsonStr)),
       );
       if (savedUri != null) {
@@ -709,10 +711,17 @@ class _HomeShellState extends ConsumerState<HomeShell>
             },
           ),
         },
-        child: Scaffold(
-          appBar: isMobile
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _ThemeWallpaperBackdrop(settings: settings),
+            Scaffold(
+              backgroundColor: _hasActiveWallpaper(settings)
+                  ? Colors.transparent
+                  : p.canvas,
+              appBar: isMobile
               ? AppBar(
-                  title: const Text('VPS Pilot'),
+                  title: const Text('Octo'),
                   actions: [
                     TextButton.icon(
                       onPressed: _openSshScanner,
@@ -778,6 +787,10 @@ class _HomeShellState extends ConsumerState<HomeShell>
                       onEdit: _editHostAndRefresh,
                       onDelete: (h) =>
                           ref.read(hostsProvider.notifier).deleteHost(h.id),
+                      currentPreset: settings.themePreset,
+                      onSelectPreset: (preset) => ref
+                          .read(settingsProvider.notifier)
+                          .updateSettings((s) => s.copyWith(themePreset: preset)),
                     ),
                     OutputConsolePane(
                       logs: logs,
@@ -790,31 +803,44 @@ class _HomeShellState extends ConsumerState<HomeShell>
                 )
               : Row(
                   children: [
-                    // Antigravity-style full-height sidebar extending cleanly behind traffic lights
-                    _OrbSidebar(
-                      hosts: hosts,
-                      selectedId: _section == _PrimarySection.host
-                          ? currentHost?.id
-                          : null,
-                      dashboardSelected: _section == _PrimarySection.dashboard,
-                      settingsSelected: _section == _PrimarySection.settings,
-                      updateVersionBadge: availableUpdate?.version,
-                      metricsMap: metricsMap,
-                      onSelectDashboard: () =>
-                          setState(() => _section = _PrimarySection.dashboard),
-                      onSelectSettings: () =>
-                          setState(() => _section = _PrimarySection.settings),
-                      onSelect: _onHostSelected,
-                      onScan: _openSshScanner,
-                      onAdd: () => showDialog<void>(
-                        context: context,
-                        builder: (_) => const HostEditorDialog(),
+                    // Antigravity-style full-height collapsible sidebar extending cleanly behind traffic lights
+                    if (!_sidebarCollapsed) ...[
+                      _OrbSidebar(
+                        hosts: hosts,
+                        selectedId: _section == _PrimarySection.host
+                            ? currentHost?.id
+                            : null,
+                        dashboardSelected:
+                            _section == _PrimarySection.dashboard,
+                        settingsSelected: _section == _PrimarySection.settings,
+                        updateVersionBadge: availableUpdate?.version,
+                        metricsMap: metricsMap,
+                        onSelectDashboard: () => setState(
+                          () => _section = _PrimarySection.dashboard,
+                        ),
+                        onSelectSettings: () => setState(
+                          () => _section = _PrimarySection.settings,
+                        ),
+                        onSelect: _onHostSelected,
+                        onScan: _openSshScanner,
+                        onAdd: () => showDialog<void>(
+                          context: context,
+                          builder: (_) => const HostEditorDialog(),
+                        ),
+                        onEdit: _editHostAndRefresh,
+                        onDelete: (h) =>
+                            ref.read(hostsProvider.notifier).deleteHost(h.id),
+                        onCollapse: () =>
+                            setState(() => _sidebarCollapsed = true),
+                        currentPreset: settings.themePreset,
+                        onSelectPreset: (preset) => ref
+                            .read(settingsProvider.notifier)
+                            .updateSettings(
+                              (s) => s.copyWith(themePreset: preset),
+                            ),
                       ),
-                      onEdit: _editHostAndRefresh,
-                      onDelete: (h) =>
-                          ref.read(hostsProvider.notifier).deleteHost(h.id),
-                    ),
-                    VerticalDivider(width: 1, color: p.border),
+                      VerticalDivider(width: 1, color: p.sidebarBorder),
+                    ],
                     // Full-height right content pane with minimal 38pt breadcrumb header
                     Expanded(
                       child: Column(
@@ -826,6 +852,11 @@ class _HomeShellState extends ConsumerState<HomeShell>
                               _PrimarySection.host =>
                                 currentHost?.name ?? '工作台',
                             },
+                            sidebarCollapsed: _sidebarCollapsed,
+                            onExpandSidebar: _sidebarCollapsed
+                                ? () =>
+                                    setState(() => _sidebarCollapsed = false)
+                                : null,
                             updateVersion: (availableUpdate != null &&
                                     _dismissedPillVersion !=
                                         availableUpdate.version)
@@ -909,7 +940,60 @@ class _HomeShellState extends ConsumerState<HomeShell>
                   ),
                 )
               : null,
+            ),
+          ],
         ),
+      ),
+    );
+  }
+
+  bool _hasActiveWallpaper(AppSettings settings) {
+    return settings.customBackgroundPath != null &&
+        settings.customBackgroundPath!.isNotEmpty;
+  }
+}
+
+class _ThemeWallpaperBackdrop extends StatelessWidget {
+  const _ThemeWallpaperBackdrop({required this.settings});
+
+  final AppSettings settings;
+
+  @override
+  Widget build(BuildContext context) {
+    final customPath = settings.customBackgroundPath;
+    final hasCustom = customPath != null &&
+        customPath.isNotEmpty &&
+        File(customPath).existsSync();
+
+    if (!hasCustom) {
+      return const SizedBox.shrink();
+    }
+
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    return Positioned.fill(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 350),
+            child: Image.file(
+              File(customPath),
+              key: ValueKey('file:$customPath'),
+              fit: BoxFit.cover,
+              width: double.infinity,
+              height: double.infinity,
+            ),
+          ),
+          // Soft atmospheric scrim: milky frost in Light workspaces, obsidian in Dark.
+          Container(
+            color: (isLight ? const Color(0xFFF5F7FB) : const Color(0xFF0D1117))
+                .withValues(
+              alpha: isLight
+                  ? (settings.backgroundScrim * 0.95).clamp(0.18, 0.72)
+                  : (settings.backgroundScrim * 0.80).clamp(0.10, 0.65),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -922,6 +1006,8 @@ class _ContentHeaderBar extends StatelessWidget {
     required this.onOpenTerminal,
     required this.onToggleConsole,
     required this.consoleOpen,
+    this.sidebarCollapsed = false,
+    this.onExpandSidebar,
     this.updateVersion,
     this.onTapUpdate,
     this.onDismissUpdate,
@@ -932,6 +1018,8 @@ class _ContentHeaderBar extends StatelessWidget {
   final VoidCallback? onOpenTerminal;
   final VoidCallback? onToggleConsole;
   final bool consoleOpen;
+  final bool sidebarCollapsed;
+  final VoidCallback? onExpandSidebar;
   final String? updateVersion;
   final VoidCallback? onTapUpdate;
   final VoidCallback? onDismissUpdate;
@@ -940,12 +1028,35 @@ class _ContentHeaderBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.palette;
 
-    return Container(
-      height: 38,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      color: p.canvas,
+    final bar = Container(
+      height: 40,
+      padding: EdgeInsets.fromLTRB(
+        sidebarCollapsed && Platform.isMacOS ? 78 : 18,
+        0,
+        16,
+        0,
+      ),
+      decoration: BoxDecoration(
+        color: p.surface,
+        border: Border(bottom: BorderSide(color: p.border)),
+      ),
       child: Row(
         children: [
+          if (sidebarCollapsed && onExpandSidebar != null) ...[
+            IconButton(
+              tooltip: '展开侧边栏',
+              onPressed: onExpandSidebar,
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              icon: Icon(
+                Icons.view_sidebar_outlined,
+                size: 16,
+                color: p.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
           ClipRRect(
             borderRadius: BorderRadius.circular(5),
             child: Image.asset(
@@ -957,7 +1068,7 @@ class _ContentHeaderBar extends StatelessWidget {
           ),
           const SizedBox(width: 7),
           Text(
-            'VPS Pilot',
+            'Octo',
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w600,
@@ -1061,14 +1172,14 @@ class _ContentHeaderBar extends StatelessWidget {
             tooltip: '扫描 SSH 主机',
             onPressed: onScan,
             visualDensity: VisualDensity.compact,
-            icon: Icon(Icons.radar, size: 16, color: p.textSecondary),
+            icon: Icon(p.icons.scan, size: 16, color: p.textSecondary),
           ),
           if (onOpenTerminal != null)
             IconButton(
               tooltip: '打开终端',
               onPressed: onOpenTerminal,
               visualDensity: VisualDensity.compact,
-              icon: Icon(Icons.terminal, size: 16, color: p.textSecondary),
+              icon: Icon(p.icons.terminal, size: 16, color: p.textSecondary),
             ),
           if (onToggleConsole != null)
             IconButton(
@@ -1076,12 +1187,19 @@ class _ContentHeaderBar extends StatelessWidget {
               onPressed: onToggleConsole,
               visualDensity: VisualDensity.compact,
               icon: Icon(
-                Icons.dock_outlined,
+                p.icons.console,
                 size: 16,
                 color: consoleOpen ? p.accent : p.textSecondary,
               ),
             ),
         ],
+      ),
+    );
+    if (!p.hasGlassWallpaper) return bar;
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: bar,
       ),
     );
   }
@@ -1101,8 +1219,11 @@ class _OrbSidebar extends StatelessWidget {
     required this.onAdd,
     required this.onEdit,
     required this.onDelete,
+    required this.currentPreset,
+    required this.onSelectPreset,
     this.updateVersionBadge,
     this.embeddedMobile = false,
+    this.onCollapse,
   });
 
   final List<VpsHost> hosts;
@@ -1118,23 +1239,119 @@ class _OrbSidebar extends StatelessWidget {
   final VoidCallback onAdd;
   final void Function(VpsHost) onEdit;
   final void Function(VpsHost) onDelete;
+  final AppThemePreset currentPreset;
+  final ValueChanged<AppThemePreset> onSelectPreset;
   final bool embeddedMobile;
+  final VoidCallback? onCollapse;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final darkSb = p.isDarkSidebar;
+
     return Container(
-      width: embeddedMobile ? double.infinity : 216,
+      width: embeddedMobile ? double.infinity : 228,
       color: embeddedMobile ? p.canvas : p.sidebar,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!embeddedMobile)
-            SizedBox(height: Platform.isMacOS ? 38 : 10),
+            SizedBox(
+              height: Platform.isMacOS ? 38 : 34,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Row(
+                  children: [
+                    const Spacer(),
+                    if (onCollapse != null)
+                      IconButton(
+                        tooltip: '收起侧边栏',
+                        onPressed: onCollapse,
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 26,
+                          minHeight: 26,
+                        ),
+                        icon: Icon(
+                          Icons.view_sidebar_outlined,
+                          size: 15.5,
+                          color: p.sidebarMuted,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          // Brand Identity Row
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+            padding: EdgeInsets.fromLTRB(14, embeddedMobile ? 12 : 2, 14, 12),
+            child: Row(
+              children: [
+                Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: p.sidebarBorder),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: Image.asset(
+                      'assets/icon/app_icon.png',
+                      width: 26,
+                      height: 26,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Text(
+                  'Octo',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.3,
+                    color: p.sidebarText,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: darkSb
+                        ? p.secondaryAccent.withValues(alpha: 0.22)
+                        : const Color(0xFFEEF2FF),
+                    borderRadius: BorderRadius.circular(99),
+                    border: Border.all(
+                      color: darkSb
+                          ? p.secondaryAccent.withValues(alpha: 0.40)
+                          : const Color(0xFFC7D2FE),
+                    ),
+                  ),
+                  child: Text(
+                    'v${UpdateService.currentVersion}',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                      color: darkSb
+                          ? const Color(0xFFA5B4FC)
+                          : p.secondaryAccent,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // Primary Dashboard nav item
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
             child: Material(
-              color: dashboardSelected ? p.surface : Colors.transparent,
+              color: dashboardSelected ? p.sidebarSurface : Colors.transparent,
               borderRadius: BorderRadius.circular(9),
               child: InkWell(
                 borderRadius: BorderRadius.circular(9),
@@ -1145,15 +1362,17 @@ class _OrbSidebar extends StatelessWidget {
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(9),
                     border: Border.all(
-                      color: dashboardSelected ? p.border : Colors.transparent,
+                      color: dashboardSelected
+                          ? p.sidebarBorder
+                          : Colors.transparent,
                     ),
                   ),
                   child: Row(
                     children: [
                       Icon(
-                        Icons.dashboard_outlined,
+                        p.icons.dashboard,
                         size: 16,
-                        color: dashboardSelected ? p.accent : p.textSecondary,
+                        color: dashboardSelected ? p.accent : p.sidebarMuted,
                       ),
                       const SizedBox(width: 9),
                       Text(
@@ -1164,10 +1383,21 @@ class _OrbSidebar extends StatelessWidget {
                               ? FontWeight.w600
                               : FontWeight.w500,
                           color: dashboardSelected
-                              ? p.textPrimary
-                              : p.textSecondary,
+                              ? p.sidebarText
+                              : p.sidebarMuted,
                         ),
                       ),
+                      if (dashboardSelected) ...[
+                        const Spacer(),
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: p.accent,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1175,22 +1405,25 @@ class _OrbSidebar extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+            padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
             child: Row(
               children: [
                 Text(
-                  '主机 (${hosts.length})',
+                  '节点列表 (${hosts.length})',
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: p.textMuted,
+                    letterSpacing: 0.2,
+                    color: p.sidebarMuted,
                   ),
                 ),
                 const Spacer(),
                 TextButton(
                   onPressed: onAdd,
                   style: TextButton.styleFrom(
-                    foregroundColor: p.accent,
+                    foregroundColor: darkSb
+                        ? const Color(0xFF60A5FA)
+                        : p.accent,
                     padding: const EdgeInsets.symmetric(horizontal: 6),
                     minimumSize: const Size(0, 26),
                   ),
@@ -1209,12 +1442,15 @@ class _OrbSidebar extends StatelessWidget {
                         children: [
                           Text(
                             '暂无主机',
-                            style: TextStyle(fontSize: 12.5, color: p.textMuted),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: p.sidebarMuted,
+                            ),
                           ),
                           const SizedBox(height: 10),
                           FilledButton.icon(
                             onPressed: onScan,
-                            icon: const Icon(Icons.radar, size: 15),
+                            icon: Icon(p.icons.scan, size: 15),
                             label: const Text('扫描 SSH'),
                           ),
                         ],
@@ -1229,15 +1465,16 @@ class _OrbSidebar extends StatelessWidget {
                       final h = hosts[i];
                       final selected = h.id == selectedId;
                       final m = metricsMap[h.id];
+                      final latencyMs = m?.value?.latencyMs;
                       final dotColor = m == null
-                          ? p.textMuted
+                          ? p.sidebarMuted
                           : m.isLoading
                               ? p.warning
                               : m.hasError
                                   ? p.danger
                                   : p.success;
                       return Material(
-                        color: selected ? p.surface : Colors.transparent,
+                        color: selected ? p.sidebarSurface : Colors.transparent,
                         borderRadius: BorderRadius.circular(9),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(9),
@@ -1247,20 +1484,29 @@ class _OrbSidebar extends StatelessWidget {
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(9),
                               border: Border.all(
-                                color: selected ? p.border : Colors.transparent,
+                                color: selected
+                                    ? p.sidebarBorder
+                                    : Colors.transparent,
                               ),
                             ),
                             child: Row(
                               children: [
                                 Container(
-                                  width: 7,
-                                  height: 7,
+                                  width: 8,
+                                  height: 8,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     color: dotColor,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: dotColor.withValues(alpha: 0.28),
+                                        blurRadius: 0,
+                                        spreadRadius: 2.5,
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                const SizedBox(width: 9),
+                                const SizedBox(width: 10),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment:
@@ -1275,7 +1521,7 @@ class _OrbSidebar extends StatelessWidget {
                                           fontWeight: selected
                                               ? FontWeight.w600
                                               : FontWeight.w500,
-                                          color: p.textPrimary,
+                                          color: p.sidebarText,
                                         ),
                                       ),
                                       Text(
@@ -1284,79 +1530,106 @@ class _OrbSidebar extends StatelessWidget {
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontFamily: 'monospace',
-                                          fontSize: 11,
-                                          color: p.textMuted,
+                                          fontSize: 10.5,
+                                          color: p.sidebarMuted,
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
-                                PopupMenuButton<String>(
-                                  padding: EdgeInsets.zero,
-                                  tooltip: '更多操作',
-                                  offset: const Offset(0, 26),
-                                  icon: Icon(
-                                    Icons.more_horiz,
-                                    size: 16,
-                                    color: p.textMuted,
-                                  ),
-                                  onSelected: (v) {
-                                    if (v == 'edit') onEdit(h);
-                                    if (v == 'delete') onDelete(h);
-                                  },
-                                  itemBuilder: (_) => [
-                                    PopupMenuItem(
-                                      value: 'edit',
-                                      height: 32,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 11,
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.tune,
-                                            size: 14.5,
-                                            color: p.textSecondary,
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(
-                                            '编辑 / 测试连接',
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              color: p.textPrimary,
-                                            ),
-                                          ),
+                                if (latencyMs != null)
+                                  Container(
+                                    margin: const EdgeInsets.only(left: 4),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5.5,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: p.sidebarSurfaceSubtle,
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      '${latencyMs}ms',
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 10,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
                                         ],
+                                        color: p.sidebarMuted,
                                       ),
                                     ),
-                                    const PopupMenuDivider(height: 6),
-                                    PopupMenuItem(
-                                      value: 'delete',
-                                      height: 32,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 11,
+                                  ),
+                                SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: PopupMenuButton<String>(
+                                    padding: EdgeInsets.zero,
+                                    tooltip: '更多操作',
+                                    offset: const Offset(0, 26),
+                                    icon: Icon(
+                                      Icons.more_horiz,
+                                      size: 15,
+                                      color: p.sidebarMuted,
+                                    ),
+                                    onSelected: (v) {
+                                      if (v == 'edit') onEdit(h);
+                                      if (v == 'delete') onDelete(h);
+                                    },
+                                    itemBuilder: (_) => [
+                                      PopupMenuItem(
+                                        value: 'edit',
+                                        height: 32,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 11,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.tune,
+                                              size: 14.5,
+                                              color: p.textSecondary,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              '编辑 / 测试连接',
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                color: p.textPrimary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.delete_outline,
-                                            size: 14.5,
-                                            color: p.danger,
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(
-                                            '删除主机',
-                                            style: TextStyle(
-                                              fontSize: 12.5,
+                                      const PopupMenuDivider(height: 6),
+                                      PopupMenuItem(
+                                        value: 'delete',
+                                        height: 32,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 11,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.delete_outline,
+                                              size: 14.5,
                                               color: p.danger,
                                             ),
-                                          ),
-                                        ],
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              '删除主机',
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                color: p.danger,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ],
                             ),
@@ -1366,11 +1639,30 @@ class _OrbSidebar extends StatelessWidget {
                     },
                   ),
           ),
-          Divider(height: 1, color: p.border),
+          // 3-Theme Quick Switcher Strip
+          Divider(height: 1, color: p.sidebarBorder),
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+            padding: const EdgeInsets.fromLTRB(10, 9, 10, 6),
+            child: Row(
+              children: [
+                for (final preset in AppThemePreset.values) ...[
+                  Expanded(
+                    child: _SidebarThemeChip(
+                      preset: preset,
+                      selected: currentPreset == preset,
+                      onTap: () => onSelectPreset(preset),
+                    ),
+                  ),
+                  if (preset != AppThemePreset.values.last)
+                    const SizedBox(width: 5),
+                ],
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 2, 10, 10),
             child: Material(
-              color: settingsSelected ? p.surface : Colors.transparent,
+              color: settingsSelected ? p.sidebarSurface : Colors.transparent,
               borderRadius: BorderRadius.circular(9),
               child: InkWell(
                 borderRadius: BorderRadius.circular(9),
@@ -1381,15 +1673,17 @@ class _OrbSidebar extends StatelessWidget {
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(9),
                     border: Border.all(
-                      color: settingsSelected ? p.border : Colors.transparent,
+                      color: settingsSelected
+                          ? p.sidebarBorder
+                          : Colors.transparent,
                     ),
                   ),
                   child: Row(
                     children: [
                       Icon(
-                        Icons.settings_outlined,
+                        p.icons.settings,
                         size: 16,
-                        color: settingsSelected ? p.accent : p.textSecondary,
+                        color: settingsSelected ? p.accent : p.sidebarMuted,
                       ),
                       const SizedBox(width: 9),
                       Text(
@@ -1400,8 +1694,8 @@ class _OrbSidebar extends StatelessWidget {
                               ? FontWeight.w600
                               : FontWeight.w500,
                           color: settingsSelected
-                              ? p.textPrimary
-                              : p.textSecondary,
+                              ? p.sidebarText
+                              : p.sidebarMuted,
                         ),
                       ),
                       if (updateVersionBadge != null) ...[
@@ -1449,6 +1743,69 @@ class _OrbSidebar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SidebarThemeChip extends StatelessWidget {
+  const _SidebarThemeChip({
+    required this.preset,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppThemePreset preset;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final bg = switch (preset) {
+      AppThemePreset.glacierLight => const Color(0xFFFFFFFF),
+      AppThemePreset.midnightSplit => const Color(0xFF1E293B),
+      AppThemePreset.deepSpaceDark => const Color(0xFF0D1117),
+    };
+    final fg = switch (preset) {
+      AppThemePreset.glacierLight =>
+        selected ? const Color(0xFF2563EB) : const Color(0xFF334155),
+      AppThemePreset.midnightSplit => const Color(0xFFE2E8F0),
+      AppThemePreset.deepSpaceDark => const Color(0xFF60A5FA),
+    };
+    final borderColor = selected
+        ? p.accent
+        : (preset == AppThemePreset.glacierLight
+            ? const Color(0xFFD5DEEC)
+            : const Color(0xFF2B3648));
+
+    return Tooltip(
+      message: preset.tagline,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(6),
+        onTap: onTap,
+        child: Container(
+          height: 24,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: borderColor,
+              width: selected ? 1.4 : 1.0,
+            ),
+          ),
+          child: Text(
+            preset.shortLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: fg,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1885,45 +2242,52 @@ class _WorkbenchTabStrip extends StatelessWidget {
               child: Row(
                 children: [
                   _UnderlineTab(
+                    icon: p.icons.tabCommands,
                     label: '全部指令',
                     selected: activeTab == 0,
                     onTap: () => onTabChanged(0),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabDocker,
                     label:
                         dockerCount != null ? 'Docker ($dockerCount)' : 'Docker',
                     selected: activeTab == 1,
                     onTap: () => onTabChanged(1),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabServices,
                     label: '代理与服务',
                     selected: activeTab == 2,
                     onTap: () => onTabChanged(2),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabTunnels,
                     label: activeTunnelCount > 0
                         ? '端口转发 ($activeTunnelCount)'
                         : '端口转发',
                     selected: activeTab == 3,
                     onTap: () => onTabChanged(3),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabPorts,
                     label: '端口占用',
                     selected: activeTab == 4,
                     onTap: () => onTabChanged(4),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabSpeed,
                     label: '网络测速',
                     selected: activeTab == 5,
                     onTap: () => onTabChanged(5),
                   ),
-                  const SizedBox(width: 18),
+                  const SizedBox(width: 16),
                   _UnderlineTab(
+                    icon: p.icons.tabSnapshot,
                     label: '快照对比',
                     selected: activeTab == 6,
                     onTap: () => onTabChanged(6),
@@ -2459,11 +2823,13 @@ class _TelemetryCell extends StatelessWidget {
 
 class _UnderlineTab extends StatelessWidget {
   const _UnderlineTab({
+    required this.icon,
     required this.label,
     required this.selected,
     required this.onTap,
   });
 
+  final IconData icon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
@@ -2484,13 +2850,24 @@ class _UnderlineTab extends StatelessWidget {
             ),
           ),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? p.accent : p.textMuted,
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13.5,
+              color: selected ? p.accent : p.textMuted,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? p.accent : p.textMuted,
+              ),
+            ),
+          ],
         ),
       ),
     );

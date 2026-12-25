@@ -4,10 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-OUT_DMG="${1:-$HOME/Downloads/VPS-Pilot-macOS.dmg}"
+OUT_DMG="${1:-$HOME/Downloads/Octo-macOS.dmg}"
 STAGE="/tmp/vps_pilot_dmg_stage"
 RW_DMG="/tmp/vps_pilot_rw.dmg"
-VOL_NAME="VPS Pilot"
+VOL_NAME="Octo"
 
 echo "==> Running unit tests..."
 dart test test/core_logic_test.dart
@@ -18,7 +18,7 @@ flutter build macos --release
 echo "==> Packaging DMG -> $OUT_DMG"
 rm -rf "$STAGE" "$OUT_DMG" "$RW_DMG"
 mkdir -p "$STAGE"
-cp -R build/macos/Build/Products/Release/vps_pilot.app "$STAGE/VPS Pilot.app"
+cp -R build/macos/Build/Products/Release/Octo.app "$STAGE/Octo.app"
 ln -s /Applications "$STAGE/Applications"
 
 # Create a temporary read-write DMG so Finder window geometry & icon positions can be styled.
@@ -37,7 +37,7 @@ tell application "Finder"
     set viewOptions to the icon view options of container window
     set arrangement of viewOptions to not arranged
     set icon size of viewOptions to 96
-    set position of item "VPS Pilot.app" of container window to {145, 145}
+    set position of item "Octo.app" of container window to {145, 145}
     set position of item "Applications" of container window to {375, 145}
     close
     open
@@ -55,7 +55,7 @@ hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT_DMG" >/de
 rm -rf "$STAGE" "$RW_DMG"
 
 # Clean temporary .app bundles so macOS Spotlight doesn't show duplicate entries.
-rm -rf build/macos/Build/Products/Debug/vps_pilot.app build/macos/Build/Products/Release/vps_pilot.app
+rm -rf build/macos/Build/Products/Debug/Octo.app build/macos/Build/Products/Release/Octo.app
 
 echo "==> Done:"
 ls -lh "$OUT_DMG"

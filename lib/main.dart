@@ -14,15 +14,21 @@ class VpsPilotApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode =
-        ref.watch(settingsProvider).value?.themeMode ?? ThemeMode.system;
+    final settings = ref.watch(settingsProvider).value;
+    final preset = settings?.themePreset ?? AppThemePreset.glacierLight;
+    final hasCustomWallpaper = settings?.customBackgroundPath != null &&
+        settings!.customBackgroundPath!.isNotEmpty;
+    final themeData = AppTheme.forPreset(
+      preset,
+      hasCustomWallpaper: hasCustomWallpaper,
+    );
 
     return MaterialApp(
-      title: 'VPS Pilot',
+      title: 'Octo',
       debugShowCheckedModeBanner: false,
-      themeMode: themeMode,
-      theme: AppTheme.light(),
-      darkTheme: AppTheme.dark(),
+      themeMode: preset.isDarkWorkspace ? ThemeMode.dark : ThemeMode.light,
+      theme: themeData,
+      darkTheme: themeData,
       home: const HomeShell(),
     );
   }

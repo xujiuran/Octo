@@ -1,5 +1,7 @@
 import 'dart:io';
+import 'dart:ui';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -28,6 +30,19 @@ class SettingsView extends ConsumerStatefulWidget {
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _checkingUpdate = false;
+
+  Future<void> _pickCustomBackground() async {
+    final files = await FilePicker.pickFiles(
+      dialogTitle: '选择自定义主题壁纸',
+      type: FileType.image,
+    );
+    if (files.isEmpty) return;
+    final path = files.first.path;
+    if (path == null || !mounted) return;
+    await ref.read(settingsProvider.notifier).updateSettings(
+          (s) => s.copyWith(customBackgroundPath: path),
+        );
+  }
 
   Future<void> _toggleLaunchAtLogin(bool enabled) async {
     try {
@@ -236,19 +251,88 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         _SettingsSection(
           title: '常规与外观',
           children: [
-            _SettingsRow(
-              title: '主题模式',
-              subtitle: '选择浅色、深色或跟随系统自动切换',
-              trailing: _InlineOptionPills<ThemeMode>(
-                value: settings.themeMode,
-                options: const [
-                  (ThemeMode.system, '跟随系统'),
-                  (ThemeMode.light, '浅色'),
-                  (ThemeMode.dark, '深色'),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '主题风格',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '选择 Octo 的工作区配色方案，支持随时在侧边栏底部一键切换',
+                    style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      for (final preset in AppThemePreset.values)
+                        _ThemePresetCard(
+                          preset: preset,
+                          selected: settings.themePreset == preset,
+                          onTap: () => ref
+                              .read(settingsProvider.notifier)
+                              .updateSettings(
+                                (s) => s.copyWith(themePreset: preset),
+                              ),
+                        ),
+                    ],
+                  ),
                 ],
-                onChanged: (mode) => ref
-                    .read(settingsProvider.notifier)
-                    .updateSettings((s) => s.copyWith(themeMode: mode)),
+              ),
+            ),
+            if (settings.customBackgroundPath != null) ...[
+              Divider(height: 1, color: p.border),
+              _SettingsRow(
+                title: '壁纸磨砂氛围',
+                subtitle: '调整背景图片与半透明磨砂卡片的对比层次',
+                trailing: _InlineOptionPills<double>(
+                  value: settings.backgroundScrim,
+                  options: const [
+                    (0.18, '鲜明'),
+                    (0.36, '适中'),
+                    (0.56, '柔和'),
+                  ],
+                  onChanged: (v) => ref
+                      .read(settingsProvider.notifier)
+                      .updateSettings((s) => s.copyWith(backgroundScrim: v)),
+                ),
+              ),
+            ],
+            Divider(height: 1, color: p.border),
+            _SettingsRow(
+              title: '自定义背景壁纸',
+              subtitle: settings.customBackgroundPath != null
+                  ? settings.customBackgroundPath!.split(Platform.pathSeparator).last
+                  : '可选本地图片作为全局工作台毛玻璃背景',
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (settings.customBackgroundPath != null) ...[
+                    TextButton(
+                      onPressed: () => ref
+                          .read(settingsProvider.notifier)
+                          .updateSettings(
+                            (s) => s.copyWith(clearCustomBackground: true),
+                          ),
+                      child: const Text('恢复默认'),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  OutlinedButton.icon(
+                    onPressed: _pickCustomBackground,
+                    icon: const Icon(Icons.image_outlined, size: 14),
+                    label: const Text('选图片'),
+                  ),
+                ],
               ),
             ),
             if (LaunchAtLoginService.isSupported) ...[
@@ -256,8 +340,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               _SettingsRow(
                 title: '开机自动启动',
                 subtitle: Platform.isMacOS
-                    ? '登录 macOS 时自动启动 VPS Pilot（写入 LaunchAgents）'
-                    : '登录 Windows 时自动启动 VPS Pilot',
+                    ? '登录 macOS 时自动启动 Octo（写入 LaunchAgents）'
+                    : '登录 Windows 时自动启动 Octo',
                 trailing: SizedBox(
                   height: 28,
                   child: FittedBox(
@@ -569,7 +653,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
             Divider(height: 1, color: p.border),
             _SettingsRow(
-              title: 'VPS Pilot v${UpdateService.currentVersion}',
+              title: 'Octo v${UpdateService.currentVersion}',
               subtitle: '纯 SSH 无 Agent 跨平台 VPS 管理与快捷指令控制台',
               trailing: FilledButton.icon(
                 onPressed: _checkingUpdate
@@ -591,6 +675,300 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _ThemePresetCard extends StatelessWidget {
+  const _ThemePresetCard({
+    required this.preset,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppThemePreset preset;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final preview = AppColors.paletteFor(preset);
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(11),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        width: 176,
+        padding: const EdgeInsets.all(9),
+        decoration: BoxDecoration(
+          color: selected ? p.accentSoft : p.surfaceSubtle,
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: selected ? preview.accent : p.border,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Miniature split-shell UI preview showing exact sidebar + workspace pairing
+            Container(
+              height: 68,
+              decoration: BoxDecoration(
+                color: preview.canvas,
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: preview.border),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: Row(
+                  children: [
+                    // Mini sidebar
+                    Container(
+                      width: 44,
+                      color: preview.sidebar,
+                      padding: const EdgeInsets.all(6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 5,
+                                height: 5,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFFFF5F57),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 3),
+                              Container(
+                                width: 5,
+                                height: 5,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFFFEBC2E),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 3),
+                              Container(
+                                width: 5,
+                                height: 5,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFF28C840),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 9),
+                          Container(
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: preview.sidebarSurface,
+                              borderRadius: BorderRadius.circular(3),
+                              border: Border.all(
+                                color: preview.sidebarBorder,
+                                width: 0.6,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Container(
+                            height: 5,
+                            width: 24,
+                            decoration: BoxDecoration(
+                              color: preview.sidebarMuted.withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Container(
+                            height: 5,
+                            width: 28,
+                            decoration: BoxDecoration(
+                              color: preview.sidebarMuted.withValues(alpha: 0.25),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(width: 1, color: preview.sidebarBorder),
+                    // Mini workspace
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.all(7),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            // Mini unified KPI strip
+                            Container(
+                              height: 14,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 5),
+                              decoration: BoxDecoration(
+                                color: preview.surface,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: preview.border,
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 16,
+                                    height: 4,
+                                    decoration: BoxDecoration(
+                                      color: preview.success,
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  Container(
+                                    width: 20,
+                                    height: 4,
+                                    decoration: BoxDecoration(
+                                      color: preview.accent,
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  Container(
+                                    width: 14,
+                                    height: 4,
+                                    decoration: BoxDecoration(
+                                      color: preview.secondaryAccent,
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            // Mini 2-column host cards
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: preview.surface,
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: preview.border,
+                                          width: 0.7,
+                                        ),
+                                      ),
+                                      padding: const EdgeInsets.all(4),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Container(
+                                            width: 18,
+                                            height: 3.5,
+                                            decoration: BoxDecoration(
+                                              color: preview.textPrimary
+                                                  .withValues(alpha: 0.7),
+                                              borderRadius:
+                                                  BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                          const Spacer(),
+                                          Container(
+                                            height: 4,
+                                            decoration: BoxDecoration(
+                                              color: preview.accent,
+                                              borderRadius:
+                                                  BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Expanded(
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: preview.surface,
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: preview.border,
+                                          width: 0.7,
+                                        ),
+                                      ),
+                                      padding: const EdgeInsets.all(4),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Container(
+                                            width: 14,
+                                            height: 3.5,
+                                            decoration: BoxDecoration(
+                                              color: preview.textPrimary
+                                                  .withValues(alpha: 0.7),
+                                              borderRadius:
+                                                  BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                          const Spacer(),
+                                          Container(
+                                            height: 4,
+                                            decoration: BoxDecoration(
+                                              color: preview.secondaryAccent,
+                                              borderRadius:
+                                                  BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    preset.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: selected ? preview.accent : p.textPrimary,
+                    ),
+                  ),
+                ),
+                if (selected)
+                  Icon(Icons.check_circle, size: 13.5, color: preview.accent),
+              ],
+            ),
+            Text(
+              preset.tagline,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10, color: p.textMuted),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -629,17 +1007,36 @@ class _SettingsSection extends StatelessWidget {
             ],
           ),
         ),
-        Container(
-          decoration: BoxDecoration(
-            color: p.surface,
+        if (p.hasGlassWallpaper)
+          ClipRRect(
             borderRadius: BorderRadius.circular(11),
-            border: Border.all(color: p.border),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: p.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: children,
+                ),
+              ),
+            ),
+          )
+        else
+          Container(
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: p.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: children,
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: children,
-          ),
-        ),
       ],
     );
   }

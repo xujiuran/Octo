@@ -288,21 +288,21 @@ PING:Google DNS||8.8.8.8||||100
     test('builds valid macOS LaunchAgent plist and resolves app path', () {
       expect(
         LaunchAtLoginService.resolveMacAppPath(
-          '/Applications/VPS Pilot.app/Contents/MacOS/vps_pilot',
+          '/Applications/Octo.app/Contents/MacOS/Octo',
         ),
-        '/Applications/VPS Pilot.app',
+        '/Applications/Octo.app',
       );
       expect(
         LaunchAtLoginService.resolveMacAppPath(
-          '/Users/demo/project/build/macos/Build/Products/Debug/vps_pilot.app/Contents/MacOS/vps_pilot',
+          '/Users/demo/project/build/macos/Build/Products/Debug/Octo.app/Contents/MacOS/Octo',
         ),
-        '/Applications/VPS Pilot.app',
+        '/Applications/Octo.app',
       );
       final plist = LaunchAtLoginService.buildLaunchAgentPlist(
-        '/Applications/VPS Pilot.app',
+        '/Applications/Octo.app',
       );
       expect(plist, contains('dev.vpspilot.vpsPilot'));
-      expect(plist, contains('/Applications/VPS Pilot.app'));
+      expect(plist, contains('/Applications/Octo.app'));
       expect(plist, contains('<key>RunAtLoad</key>'));
     });
   });

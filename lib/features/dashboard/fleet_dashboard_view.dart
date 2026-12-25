@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -80,7 +82,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.dashboard_outlined, size: 42, color: p.textMuted),
+              Icon(p.icons.dashboard, size: 42, color: p.textMuted),
               const SizedBox(height: 12),
               Text(
                 '暂无监控主机',
@@ -101,7 +103,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
                 children: [
                   FilledButton.icon(
                     onPressed: widget.onScanHost,
-                    icon: const Icon(Icons.radar, size: 16),
+                    icon: Icon(p.icons.scan, size: 16),
                     label: const Text('扫描 SSH'),
                   ),
                   OutlinedButton.icon(
@@ -117,9 +119,9 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
       );
     }
 
-    // Aggregate KPI stats across hosts that have fetched data.
     var onlineCount = 0;
     var totalDockerRunning = 0;
+    var totalDockerAll = 0;
     var totalMemUsedMb = 0;
     var totalMemTotalMb = 0;
     var totalLatencyMs = 0;
@@ -131,6 +133,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
       if (m != null) {
         onlineCount++;
         totalDockerRunning += m.dockerRunning;
+        totalDockerAll += m.dockerTotal;
         totalMemUsedMb += m.memUsedMb;
         totalMemTotalMb += m.memTotalMb;
         totalLatencyMs += m.latencyMs;
@@ -141,9 +144,14 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
 
     final avgLatency =
         onlineCount > 0 ? (totalLatencyMs / onlineCount).round() : 0;
+    final onlineRatio = hosts.isEmpty ? 0.0 : onlineCount / hosts.length;
+    final memRatio =
+        totalMemTotalMb > 0 ? (totalMemUsedMb / totalMemTotalMb) : 0.0;
+    final totalTraffic = totalRxBytes + totalTxBytes;
+    final txRatio = totalTraffic > 0 ? totalTxBytes / totalTraffic : 0.5;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
       children: [
         // Dashboard header bar (responsive, zero horizontal overflow)
         Row(
@@ -198,7 +206,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
         ),
         const SizedBox(height: 12),
 
-        // Cyber Ops Companion Banner
+        // Anthropomorphic Ops Companion Banner
         CyberPetBanner(hosts: hosts, isRacing: _isRacing),
         const SizedBox(height: 12),
 
@@ -250,89 +258,318 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
           ),
           const SizedBox(height: 10),
 
-        // Top 4 KPI summary cards
-        LayoutBuilder(
-          builder: (ctx, constraints) {
-            final cols = constraints.maxWidth >= 700 ? 4 : 2;
-            const gap = 10.0;
-            final w = (constraints.maxWidth - gap * (cols - 1)) / cols;
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                SizedBox(
-                  width: w,
-                  child: _KpiSummaryTile(
-                    label: '在线节点',
-                    value: '$onlineCount / ${hosts.length}',
-                    sub: onlineCount == hosts.length ? '全部在线' : '点击刷新探测全部',
-                    valueColor: onlineCount > 0 ? p.success : p.textPrimary,
-                  ),
-                ),
-                SizedBox(
-                  width: w,
-                  child: _KpiSummaryTile(
-                    label: '总内存占用',
-                    value: totalMemTotalMb > 0
-                        ? '${_formatMb(totalMemUsedMb)} / ${_formatMb(totalMemTotalMb)}'
-                        : '-',
-                    sub: totalMemTotalMb > 0
-                        ? '利用率 ${(totalMemUsedMb * 100 / totalMemTotalMb).toStringAsFixed(0)}%'
-                        : '等待采集',
-                  ),
-                ),
-                SizedBox(
-                  width: w,
-                  child: _KpiSummaryTile(
-                    label: 'Docker 运行中',
-                    value: '$totalDockerRunning',
-                    sub: avgLatency > 0 ? '平均延迟 ${avgLatency}ms' : '跨节点汇总',
-                  ),
-                ),
-                SizedBox(
-                  width: w,
-                  child: _KpiSummaryTile(
-                    label: '累计流量汇总',
-                    value: '↑ ${ServerMetrics.formatBytes(totalTxBytes)}',
-                    sub: '↓ ${ServerMetrics.formatBytes(totalRxBytes)}',
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 16),
+          // Unified Single-Row Hairline Telemetry Strip (wraps to 2x2 on narrow widths)
+          _UnifiedKpiStrip(
+            onlineCount: onlineCount,
+            totalHosts: hosts.length,
+            onlineRatio: onlineRatio,
+            memLabel: totalMemTotalMb > 0
+                ? '${_formatMb(totalMemUsedMb)} / ${_formatMb(totalMemTotalMb)}'
+                : '-',
+            memSub: totalMemTotalMb > 0
+                ? '集群平均利用率 ${(memRatio * 100).toStringAsFixed(0)}%'
+                : '等待采集',
+            memRatio: totalMemTotalMb > 0 ? memRatio : null,
+            dockerLabel: totalDockerAll > 0
+                ? '$totalDockerRunning / $totalDockerAll'
+                : '$totalDockerRunning',
+            dockerSub: avgLatency > 0 ? '平均响应 ${avgLatency}ms' : '跨节点汇总',
+            txLabel: '↑ ${ServerMetrics.formatBytes(totalTxBytes)}',
+            rxSub: '↓ ${ServerMetrics.formatBytes(totalRxBytes)}',
+            txRatio: txRatio,
+          ),
+          const SizedBox(height: 16),
 
-        // Per-host board cards grid
-        LayoutBuilder(
-          builder: (ctx, constraints) {
-            final cols = constraints.maxWidth >= 740 ? 2 : 1;
-            const gap = 12.0;
-            final cardWidth = (constraints.maxWidth - gap * (cols - 1)) / cols;
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                for (final host in hosts)
-                  SizedBox(
-                    width: cardWidth,
-                    child: _HostBoardCard(
-                      host: host,
-                      metrics: metricsMap[host.id],
-                      onRefresh: () => ref
-                          .read(metricsMapProvider.notifier)
-                          .refreshHost(host),
-                      onOpenWorkspace: () => widget.onOpenHost(host),
-                      onOpenTerminal: () => widget.onOpenTerminal(host),
-                      onEditHost: () => widget.onEditHost(host),
+          // Per-host command deck cards grid
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final cols = constraints.maxWidth >= 760 ? 2 : 1;
+              const gap = 12.0;
+              final cardWidth =
+                  (constraints.maxWidth - gap * (cols - 1)) / cols;
+              return Wrap(
+                spacing: gap,
+                runSpacing: gap,
+                children: [
+                  for (final host in hosts)
+                    SizedBox(
+                      width: cardWidth,
+                      child: _HostBoardCard(
+                        host: host,
+                        metrics: metricsMap[host.id],
+                        onRefresh: () => ref
+                            .read(metricsMapProvider.notifier)
+                            .refreshHost(host),
+                        onOpenWorkspace: () => widget.onOpenHost(host),
+                        onOpenTerminal: () => widget.onOpenTerminal(host),
+                        onEditHost: () => widget.onEditHost(host),
+                      ),
                     ),
-                  ),
-              ],
-            );
-          },
-        ),
+                ],
+              );
+            },
+          ),
         ],
       ],
+    );
+  }
+}
+
+class _GlassCard extends StatelessWidget {
+  const _GlassCard({
+    required this.child,
+    this.borderRadius = 12,
+    this.accentTint,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final Color? accentTint;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final inner = Container(
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(borderRadius),
+        border: Border.all(color: p.border),
+        boxShadow: p.isDarkWorkspace
+            ? null
+            : [
+                BoxShadow(
+                  color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                  blurRadius: 10,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+      ),
+      child: child,
+    );
+
+    if (!p.hasGlassWallpaper) return inner;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(borderRadius),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: inner,
+      ),
+    );
+  }
+}
+
+class _UnifiedKpiStrip extends StatelessWidget {
+  const _UnifiedKpiStrip({
+    required this.onlineCount,
+    required this.totalHosts,
+    required this.onlineRatio,
+    required this.memLabel,
+    required this.memSub,
+    required this.memRatio,
+    required this.dockerLabel,
+    required this.dockerSub,
+    required this.txLabel,
+    required this.rxSub,
+    required this.txRatio,
+  });
+
+  final int onlineCount;
+  final int totalHosts;
+  final double onlineRatio;
+  final String memLabel;
+  final String memSub;
+  final double? memRatio;
+  final String dockerLabel;
+  final String dockerSub;
+  final String txLabel;
+  final String rxSub;
+  final double txRatio;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final cells = [
+      _StripKpiCell(
+        label: '在线节点',
+        value: '$onlineCount / $totalHosts',
+        valueColor: onlineCount > 0 ? p.success : p.textPrimary,
+        footer: onlineCount == totalHosts ? '全部节点在线' : '点击刷新探测全部',
+        badgeText: '${(onlineRatio * 100).round()}%',
+        badgeColor: p.success,
+      ),
+      _StripKpiCell(
+        label: '总内存占用',
+        value: memLabel,
+        footer: memSub,
+        badgeText: memRatio != null ? '${(memRatio! * 100).round()}%' : null,
+        badgeColor: p.accent,
+      ),
+      _StripKpiCell(
+        label: 'Docker 运行中',
+        value: dockerLabel,
+        footer: dockerSub,
+        badgeText: 'CONTAINERS',
+        badgeColor: p.secondaryAccent,
+      ),
+      _StripKpiCell(
+        label: '累计流量汇总',
+        value: txLabel,
+        footer: rxSub,
+        dualBarRatio: txRatio,
+      ),
+    ];
+
+    return _GlassCard(
+      borderRadius: 12,
+      child: LayoutBuilder(
+        builder: (ctx, constraints) {
+          if (constraints.maxWidth >= 680) {
+            return IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < cells.length; i++) ...[
+                    Expanded(child: cells[i]),
+                    if (i < cells.length - 1)
+                      VerticalDivider(width: 1, color: p.border),
+                  ],
+                ],
+              ),
+            );
+          }
+          return Column(
+            children: [
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: cells[0]),
+                    VerticalDivider(width: 1, color: p.border),
+                    Expanded(child: cells[1]),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: p.border),
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: cells[2]),
+                    VerticalDivider(width: 1, color: p.border),
+                    Expanded(child: cells[3]),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _StripKpiCell extends StatelessWidget {
+  const _StripKpiCell({
+    required this.label,
+    required this.value,
+    required this.footer,
+    this.valueColor,
+    this.badgeText,
+    this.badgeColor,
+    this.dualBarRatio,
+  });
+
+  final String label;
+  final String value;
+  final String footer;
+  final Color? valueColor;
+  final String? badgeText;
+  final Color? badgeColor;
+  final double? dualBarRatio;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: p.textMuted,
+                  ),
+                ),
+              ),
+              if (badgeText != null)
+                Text(
+                  badgeText!,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: badgeColor ?? p.textMuted,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 18.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.4,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: valueColor ?? p.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            footer,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: p.textMuted,
+            ),
+          ),
+          if (dualBarRatio != null) ...[
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: SizedBox(
+                height: 4,
+                child: Row(
+                  children: [
+                    Expanded(
+                      flex: (dualBarRatio! * 100).round().clamp(5, 95),
+                      child: Container(color: p.accent),
+                    ),
+                    const SizedBox(width: 2),
+                    Expanded(
+                      flex: ((1 - dualBarRatio!) * 100).round().clamp(5, 95),
+                      child: Container(color: p.secondaryAccent),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -366,65 +603,9 @@ class _BoardModePill extends StatelessWidget {
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? p.textPrimary : p.textMuted,
+            color: selected ? p.accent : p.textMuted,
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _KpiSummaryTile extends StatelessWidget {
-  const _KpiSummaryTile({
-    required this.label,
-    required this.value,
-    required this.sub,
-    this.valueColor,
-  });
-
-  final String label;
-  final String value;
-  final String sub;
-  final Color? valueColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: TextStyle(fontSize: 11.5, color: p.textMuted)),
-          const SizedBox(height: 5),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: valueColor ?? p.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            sub,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: p.textMuted,
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -452,6 +633,11 @@ class _HostBoardCard extends StatelessWidget {
     return '${mb}M';
   }
 
+  String _compactLoad(String loadAvg) {
+    final first = loadAvg.trim().split(RegExp(r'\s+')).firstOrNull;
+    return first == null || first.isEmpty ? loadAvg : '负载 $first';
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -463,29 +649,75 @@ class _HostBoardCard extends StatelessWidget {
                 ? p.danger
                 : p.success;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: p.border),
-      ),
+    final latency = metrics?.value?.latencyMs;
+    final latencyColor = latency == null
+        ? p.textMuted
+        : latency < 120
+            ? p.success
+            : latency < 350
+                ? p.warning
+                : p.accent;
+
+    return _GlassCard(
+      borderRadius: 13,
+      accentTint: metrics?.hasError == true ? p.danger : p.accent,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Header
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 11, 10, 10),
+            padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
             child: Row(
               children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: statusColor,
+                // Themed Host Icon Tile with live corner status dot
+                SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [
+                              p.accent.withValues(alpha: 0.22),
+                              p.secondaryAccent.withValues(alpha: 0.16),
+                            ],
+                          ),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: p.accent.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Icon(p.icons.host, size: 16, color: p.accent),
+                      ),
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: Container(
+                          width: 9.5,
+                          height: 9.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: statusColor,
+                            border: Border.all(color: p.surface, width: 1.8),
+                            boxShadow: [
+                              BoxShadow(
+                                color: statusColor.withValues(alpha: 0.6),
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -498,7 +730,7 @@ class _HostBoardCard extends StatelessWidget {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 14,
+                                fontSize: 14.5,
                                 fontWeight: FontWeight.w700,
                                 color: p.textPrimary,
                               ),
@@ -509,17 +741,21 @@ class _HostBoardCard extends StatelessWidget {
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
-                                vertical: 1,
+                                vertical: 1.5,
                               ),
                               decoration: BoxDecoration(
                                 color: p.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(4),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: p.border.withValues(alpha: 0.5),
+                                ),
                               ),
                               child: Text(
                                 '${metrics!.value!.cpuCores}C · ${metrics!.value!.arch}',
                                 style: TextStyle(
                                   fontFamily: 'monospace',
-                                  fontSize: 10.5,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
                                   color: p.textSecondary,
                                 ),
                               ),
@@ -541,21 +777,24 @@ class _HostBoardCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (metrics?.value != null)
+                if (latency != null)
                   Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: p.success.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(5),
+                      color: latencyColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: latencyColor.withValues(alpha: 0.35),
+                      ),
                     ),
                     child: Text(
-                      '${metrics!.value!.latencyMs}ms',
+                      '${latency}ms',
                       style: TextStyle(
                         fontFamily: 'monospace',
                         fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: p.success,
+                        fontWeight: FontWeight.w700,
+                        color: latencyColor,
                       ),
                     ),
                   ),
@@ -568,11 +807,11 @@ class _HostBoardCard extends StatelessWidget {
               ],
             ),
           ),
-          Divider(height: 1, color: p.border),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
 
           // Body
           Padding(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
             child: metrics == null
                 ? Row(
                     children: [
@@ -592,7 +831,7 @@ class _HostBoardCard extends StatelessWidget {
                   )
                 : metrics!.when(
                     loading: () => const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 18),
+                      padding: EdgeInsets.symmetric(vertical: 24),
                       child: LinearProgressIndicator(minHeight: 3),
                     ),
                     error: (e, _) => Row(
@@ -624,61 +863,126 @@ class _HostBoardCard extends StatelessWidget {
                     data: (m) => Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _BoardBarRow(
-                          label: 'CPU',
-                          value:
-                              '${(m.cpuPercent * 100).toStringAsFixed(0)}%  (负载 ${m.loadAvg})',
-                          progress: m.cpuPercent,
+                        // 3 Radial Speedometer Gauges for CPU / Memory / Disk
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.surfaceSubtle.withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: p.border.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: _RadialMetricDial(
+                                  label: 'CPU',
+                                  progress: m.cpuPercent,
+                                  detail: _compactLoad(m.loadAvg),
+                                  accent: p.accent,
+                                ),
+                              ),
+                              Expanded(
+                                child: _RadialMetricDial(
+                                  label: '内存',
+                                  progress: m.memPercent,
+                                  detail:
+                                      '${_formatMb(m.memUsedMb)}/${_formatMb(m.memTotalMb)}',
+                                  accent: p.secondaryAccent,
+                                ),
+                              ),
+                              Expanded(
+                                child: _RadialMetricDial(
+                                  label: '磁盘',
+                                  progress: m.diskPercent,
+                                  detail:
+                                      '${m.diskUsedLabel}/${m.diskTotalLabel}',
+                                  accent: p.success,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        const SizedBox(height: 10),
-                        _BoardBarRow(
-                          label: '内存',
-                          value:
-                              '${_formatMb(m.memUsedMb)} / ${_formatMb(m.memTotalMb)} (${(m.memPercent * 100).toStringAsFixed(0)}%)',
-                          progress: m.memPercent,
-                        ),
-                        const SizedBox(height: 10),
-                        _BoardBarRow(
-                          label: '磁盘',
-                          value:
-                              '${m.diskUsedLabel} / ${m.diskTotalLabel} (${(m.diskPercent * 100).toStringAsFixed(0)}%)',
-                          progress: m.diskPercent,
-                        ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 11),
+
+                        // Structured Telemetry Chips
                         Wrap(
-                          spacing: 14,
+                          spacing: 6,
                           runSpacing: 6,
                           children: [
-                            _MiniStat(
-                              icon: Icons.swap_vert,
+                            _StatChip(
+                              icon: Icons.swap_vert_rounded,
                               text:
                                   '↓${ServerMetrics.formatBytes(m.rxBytes)} ↑${ServerMetrics.formatBytes(m.txBytes)}',
                             ),
-                            _MiniStat(
-                              icon: Icons.widgets_outlined,
+                            _StatChip(
+                              icon: p.icons.tabDocker,
                               text: 'Docker ${m.dockerRunning}/${m.dockerTotal}',
+                              accentColor: m.dockerRunning > 0
+                                  ? p.success
+                                  : null,
                             ),
-                            _MiniStat(
+                            _StatChip(
                               icon: Icons.hub_outlined,
                               text: 'TCP ${m.tcpEstablished}',
                             ),
-                            _MiniStat(
-                              icon: Icons.schedule,
+                            _StatChip(
+                              icon: Icons.schedule_rounded,
                               text: m.uptime,
                             ),
                           ],
                         ),
                         if (m.topProcesses.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          Text(
-                            'Top: ${m.topProcesses.take(2).join("  ·  ")}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 11,
-                              color: p.textMuted,
-                            ),
+                          const SizedBox(height: 9),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 5,
+                            children: [
+                              for (final proc in m.topProcesses.take(2))
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.consoleBg.withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: p.border.withValues(alpha: 0.25),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 5,
+                                        height: 5,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: p.accent,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Flexible(
+                                        child: Text(
+                                          proc,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontSize: 10.5,
+                                            color: p.textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
                           ),
                         ],
                       ],
@@ -687,38 +991,52 @@ class _HostBoardCard extends StatelessWidget {
           ),
 
           // Footer actions
-          Divider(height: 1, color: p.border),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(
               children: [
                 if (metrics?.value != null)
                   Expanded(
-                    child: Text(
-                      metrics!.value!.osName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.developer_board_rounded,
+                          size: 13,
+                          color: p.textMuted,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            metrics!.value!.osName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: p.textMuted),
+                          ),
+                        ),
+                      ],
                     ),
                   )
                 else
                   const Spacer(),
-                TextButton(
+                OutlinedButton.icon(
                   onPressed: onOpenTerminal,
-                  style: TextButton.styleFrom(
+                  style: OutlinedButton.styleFrom(
                     minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
                   ),
-                  child: const Text('终端', style: TextStyle(fontSize: 12)),
+                  icon: Icon(p.icons.terminal, size: 13),
+                  label: const Text('终端', style: TextStyle(fontSize: 11.5)),
                 ),
-                const SizedBox(width: 4),
-                FilledButton(
+                const SizedBox(width: 6),
+                FilledButton.icon(
                   onPressed: onOpenWorkspace,
                   style: FilledButton.styleFrom(
                     minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
-                  child: const Text('进入工作台', style: TextStyle(fontSize: 12)),
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 13.5),
+                  label: const Text('工作台', style: TextStyle(fontSize: 11.5)),
                 ),
               ],
             ),
@@ -729,51 +1047,77 @@ class _HostBoardCard extends StatelessWidget {
   }
 }
 
-class _BoardBarRow extends StatelessWidget {
-  const _BoardBarRow({
+class _RadialMetricDial extends StatelessWidget {
+  const _RadialMetricDial({
     required this.label,
-    required this.value,
     required this.progress,
+    required this.detail,
+    required this.accent,
   });
 
   final String label;
-  final String value;
   final double progress;
+  final String detail;
+  final Color accent;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    final barColor = progress > 0.85
+    final clamped = progress.clamp(0.0, 1.0);
+    final dialColor = clamped > 0.85
         ? p.danger
-        : progress > 0.65
+        : clamped > 0.65
             ? p.warning
-            : p.accent;
+            : accent;
+
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Row(
-          children: [
-            Text(label, style: TextStyle(fontSize: 11.5, color: p.textMuted)),
-            const Spacer(),
-            Text(
-              value,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: p.textPrimary,
+        SizedBox(
+          width: 76,
+          height: 64,
+          child: CustomPaint(
+            painter: _ArcGaugePainter(
+              progress: clamped,
+              color: dialColor,
+              trackColor: p.border.withValues(alpha: 0.35),
+              strokeWidth: 4.8,
+              fullCircle: false,
+            ),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 5),
+                child: Text(
+                  '${(clamped * 100).toStringAsFixed(0)}%',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: p.textPrimary,
+                  ),
+                ),
               ),
             ),
-          ],
+          ),
         ),
-        const SizedBox(height: 5),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(3),
-          child: LinearProgressIndicator(
-            value: progress.clamp(0.0, 1.0),
-            minHeight: 5,
-            backgroundColor: p.surfaceSubtle,
-            color: barColor,
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: dialColor,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          detail,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 10,
+            color: p.textMuted,
           ),
         ),
       ],
@@ -781,29 +1125,105 @@ class _BoardBarRow extends StatelessWidget {
   }
 }
 
-class _MiniStat extends StatelessWidget {
-  const _MiniStat({required this.icon, required this.text});
+class _ArcGaugePainter extends CustomPainter {
+  _ArcGaugePainter({
+    required this.progress,
+    required this.color,
+    required this.trackColor,
+    required this.strokeWidth,
+    required this.fullCircle,
+  });
+
+  final double progress;
+  final Color color;
+  final Color trackColor;
+  final double strokeWidth;
+  final bool fullCircle;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2 + (fullCircle ? 0 : 3));
+    final radius = math.min(size.width, size.height) / 2 - strokeWidth;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+
+    final startAngle = fullCircle ? -math.pi / 2 : math.pi * 0.78;
+    final totalSweep = fullCircle ? math.pi * 2 : math.pi * 1.44;
+
+    final trackPaint = Paint()
+      ..color = trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round;
+    canvas.drawArc(rect, startAngle, totalSweep, false, trackPaint);
+
+    if (progress > 0.005) {
+      final sweep = totalSweep * progress.clamp(0.02, 1.0);
+      // Soft neon glow behind active arc
+      final glowPaint = Paint()
+        ..color = color.withValues(alpha: 0.32)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth + 3
+        ..strokeCap = StrokeCap.round
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4);
+      canvas.drawArc(rect, startAngle, sweep, false, glowPaint);
+
+      final fgPaint = Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      canvas.drawArc(rect, startAngle, sweep, false, fgPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ArcGaugePainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.color != color ||
+      oldDelegate.trackColor != trackColor;
+}
+
+class _StatChip extends StatelessWidget {
+  const _StatChip({
+    required this.icon,
+    required this.text,
+    this.accentColor,
+  });
 
   final IconData icon;
   final String text;
+  final Color? accentColor;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 13, color: p.textMuted),
-        const SizedBox(width: 4),
-        Text(
-          text,
-          style: TextStyle(
-            fontSize: 11,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            color: p.textSecondary,
-          ),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: p.surfaceSubtle.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: accentColor != null
+              ? accentColor!.withValues(alpha: 0.35)
+              : p.border.withValues(alpha: 0.35),
         ),
-      ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 12, color: accentColor ?? p.textMuted),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 10.5,
+              fontWeight: FontWeight.w500,
+              color: p.textSecondary,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
