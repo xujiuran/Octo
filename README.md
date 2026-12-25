@@ -1,22 +1,38 @@
-# VPS Pilot
+<p align="center">
+  <img src="assets/icon/app_icon.png" width="88" alt="Octo" />
+</p>
 
-一个面向 **Android / macOS / Windows** 的开源跨平台轻量 VPS 管理工具（Flutter + 纯 SSH，无需在服务端安装任何 Agent）。
+<h1 align="center">Octo</h1>
 
-核心理念是 **Action-First（快捷指令优先）**：把日常高频的博客构建、Docker 容器维护、代理服务启停、AI 脚本运行变成可配置的一键卡片，交互式终端作为兜底工具。
+<p align="center">
+  面向 <strong>macOS / Windows / Android</strong> 的开源跨平台轻量 VPS 运维工作台（Flutter + 纯 SSH，无需服务端 Agent）
+</p>
 
-## 已实现 MVP 功能
+核心理念是 **Action-First（快捷指令优先）**：把日常高频的 Docker 容器维护、Systemd 服务管理、SSH 隧道转发、端口占用排查、节点测速赛马与实验脚本变成一目了然的一键面板，交互式终端作为兜底工具。
 
-- **纯 SSH 连接池**：基于 `dartssh2`，支持密码与 SSH 私钥（含 Passphrase），单主机复用长连接与心跳保活。
+## 核心特性
+
+- **纯 SSH 零侵入连接池**：基于 `dartssh2`，支持密码 / 私钥（含 Passphrase）、多端口自动容灾回退，以及内置 HTTP / SOCKS5 代理（支持自动绕过局域网与 Tailscale 内网）。
+- **节点监控看板与实时拓扑赛马**：
+  - 一体化细线遥测条 + 2 列主机环形仪表卡片，单次 SSH 往返采集 CPU、内存、磁盘、负载、流量、TCP 连接数与 Top 进程。
+  - **实时节点拓扑与延迟赛马**：45°/90° 规整折线拓扑图 + 并发吞吐/延迟竞速赛马模式。
 - **自定义快捷指令引擎**：
-  - 内置「博客」「Docker」「代理」「AI」「系统」精选模板，可自由增删改与置顶。
-  - 支持 `{{变量名:默认值}}` 模板语法（工作目录和命令正文均支持），执行时自动弹出参数表单与最终命令预览。
-  - 支持「实时输出」「状态徽章」「静默提示」三种展示模式，以及高危命令二次确认。
-- **轻量服务器状态概览**：单次 SSH 往返采集 CPU、内存、磁盘、系统负载与运行中的 Docker 容器数。
-- **配置导入与导出**：
-  - 桌面端（macOS / Windows / Linux）一键扫描 `~/.ssh/config` 导入主机。
-  - 支持全平台选择 SSH Config 文件导入，以及 JSON 配置包导入/导出（不含敏感私钥和密码）。
-- **兜底交互终端**：基于 `xterm`，附带移动端常用快捷按键栏（Ctrl+C / Tab / Esc / 方向键等）。
-- **三端自适应布局**：桌面端三栏工作台（主机列表 + 指令网格 + 实时日志控制台），移动端底部导航 + 底部日志抽屉。
+  - 内置精选模板，支持 `{{变量名:默认值}}` 动态参数表单、命令预览、置顶常用操作与高危命令二次确认。
+- **多维度运维工作台**：
+  - **Docker 容器**、**Systemd 服务**、**SSH 本地端口转发隧道**、**监听端口占用面板**、**节点测速**、**配置快照对比**与兜底 **xterm 交互终端**。
+- **桌面端原生体验**：
+  - **三套协调主题**：冰川白、蓝灰双色、深空暗，侧边栏一键切换；支持自定义本地壁纸毛玻璃效果与可收起侧边栏。
+  - **macOS 菜单栏常驻**（自适应黑白模板图标）、关闭窗口最小化到状态栏、开机自动启动与 GitHub Releases 静默更新检测。
+- **配置扫描与安全备份**：
+  - 一键扫描本机 `~/.ssh/config` 与 `known_hosts` 导入主机，支持 JSON 配置包导入/导出（不含敏感私钥与密码）。
+
+## 下载安装
+
+前往 [GitHub Releases](https://github.com/xujiuran/vps-pilot/releases) 下载对应平台安装包：
+
+- **macOS**：`Octo-macOS.dmg`
+- **Windows**：`Octo-Windows.zip`
+- **Android**：`Octo-Android.apk`
 
 ## 本地运行
 
@@ -29,5 +45,5 @@ flutter run -d macos    # 或 windows / android 设备
 
 ```bash
 flutter analyze
-flutter test
+dart test test/core_logic_test.dart
 ```
