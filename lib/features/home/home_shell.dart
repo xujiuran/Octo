@@ -44,7 +44,8 @@ class HomeShell extends ConsumerStatefulWidget {
   ConsumerState<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends ConsumerState<HomeShell> {
+class _HomeShellState extends ConsumerState<HomeShell>
+    with WidgetsBindingObserver {
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
 
@@ -56,9 +57,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   String _searchQuery = '';
   String? _lastAutoRefreshedHostId;
   Timer? _globalRefreshTimer;
+  Timer? _updateDelayTimer;
   Timer? _updatePollTimer;
+  DateTime? _lastUpdateCheckAt;
+  String? _dismissedPillVersion;
   int _activeRefreshInterval = 0;
-  String? _lastNotifiedUpdateVersion;
   bool _updatePollInitialized = false;
 
   bool get _isDesktop =>
@@ -67,10 +70,25 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     StatusBarBridge.init(
       onRefreshRequested: _refreshAllHosts,
       onOpenUpdateRequested: _openAvailableUpdateDialog,
     );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final current = ref.read(settingsProvider).value;
+      if (current != null && current.autoCheckUpdates) {
+        final last = _lastUpdateCheckAt;
+        if (last == null ||
+            DateTime.now().difference(last) >= const Duration(minutes: 15)) {
+          _runSilentUpdateCheck(current.updateRepo);
+        }
+      }
+    }
   }
 
   void _openAvailableUpdateDialog() {
@@ -88,6 +106,8 @@ class _HomeShellState extends ConsumerState<HomeShell> {
 
   void _ensureUpdatePolling(AppSettings settings) {
     if (!settings.autoCheckUpdates) {
+      _updateDelayTimer?.cancel();
+      _updateDelayTimer = null;
       _updatePollTimer?.cancel();
       _updatePollTimer = null;
       _updatePollInitialized = false;
@@ -96,9 +116,14 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     if (_updatePollInitialized) return;
     _updatePollInitialized = true;
 
-    _runSilentUpdateCheck(settings.updateRepo);
+    // Delay initial check by 3s so it never janks startup or flashes abruptly.
+    _updateDelayTimer?.cancel();
+    _updateDelayTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) _runSilentUpdateCheck(settings.updateRepo);
+    });
+
     _updatePollTimer?.cancel();
-    _updatePollTimer = Timer.periodic(const Duration(hours: 6), (_) {
+    _updatePollTimer = Timer.periodic(const Duration(hours: 2), (_) {
       final current = ref.read(settingsProvider).value;
       if (mounted && current != null && current.autoCheckUpdates) {
         _runSilentUpdateCheck(current.updateRepo);
@@ -107,30 +132,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   Future<void> _runSilentUpdateCheck(String repo) async {
+    _lastUpdateCheckAt = DateTime.now();
     final res = await UpdateService.checkForUpdates(repo);
     if (!mounted) return;
     if (res.hasUpdate && res.latest != null) {
-      final latest = res.latest!;
-      ref.read(availableUpdateProvider.notifier).setRelease(latest);
-      if (_lastNotifiedUpdateVersion != latest.version) {
-        _lastNotifiedUpdateVersion = latest.version;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            duration: const Duration(seconds: 8),
-            content: Text('发现新版本 v${latest.version}'),
-            action: SnackBarAction(
-              label: '查看更新',
-              onPressed: () {
-                if (!mounted) return;
-                showDialog<void>(
-                  context: context,
-                  builder: (_) => UpdateDialog(release: latest),
-                );
-              },
-            ),
-          ),
-        );
-      }
+      ref.read(availableUpdateProvider.notifier).setRelease(res.latest!);
     } else if (res.error == null) {
       ref.read(availableUpdateProvider.notifier).setRelease(null);
     }
@@ -138,7 +144,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _globalRefreshTimer?.cancel();
+    _updateDelayTimer?.cancel();
     _updatePollTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -818,6 +826,18 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                               _PrimarySection.host =>
                                 currentHost?.name ?? '工作台',
                             },
+                            updateVersion: (availableUpdate != null &&
+                                    _dismissedPillVersion !=
+                                        availableUpdate.version)
+                                ? availableUpdate.version
+                                : null,
+                            onTapUpdate: _openAvailableUpdateDialog,
+                            onDismissUpdate: availableUpdate == null
+                                ? null
+                                : () => setState(
+                                      () => _dismissedPillVersion =
+                                          availableUpdate.version,
+                                    ),
                             onScan: _openSshScanner,
                             onOpenTerminal: (_section == _PrimarySection.host &&
                                     currentHost != null)
@@ -902,6 +922,9 @@ class _ContentHeaderBar extends StatelessWidget {
     required this.onOpenTerminal,
     required this.onToggleConsole,
     required this.consoleOpen,
+    this.updateVersion,
+    this.onTapUpdate,
+    this.onDismissUpdate,
   });
 
   final String breadcrumbSection;
@@ -909,6 +932,9 @@ class _ContentHeaderBar extends StatelessWidget {
   final VoidCallback? onOpenTerminal;
   final VoidCallback? onToggleConsole;
   final bool consoleOpen;
+  final String? updateVersion;
+  final VoidCallback? onTapUpdate;
+  final VoidCallback? onDismissUpdate;
 
   @override
   Widget build(BuildContext context) {
@@ -956,6 +982,80 @@ class _ContentHeaderBar extends StatelessWidget {
                 color: p.textSecondary,
               ),
             ),
+          ),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 260),
+            child: updateVersion == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    key: ValueKey(updateVersion),
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Tooltip(
+                      message: '发现新版本 v$updateVersion，点击查看更新',
+                      child: Container(
+                        height: 23,
+                        decoration: BoxDecoration(
+                          color: p.accentSoft,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: p.accent.withValues(alpha: 0.28),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            InkWell(
+                              onTap: onTapUpdate,
+                              borderRadius: const BorderRadius.horizontal(
+                                left: Radius.circular(12),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(8, 0, 5, 0),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 5.5,
+                                      height: 5.5,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: p.accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      '新版本 v$updateVersion',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w500,
+                                        color: p.accent,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (onDismissUpdate != null)
+                              InkWell(
+                                onTap: onDismissUpdate,
+                                borderRadius: const BorderRadius.horizontal(
+                                  right: Radius.circular(12),
+                                ),
+                                child: Padding(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(2, 0, 6, 0),
+                                  child: Icon(
+                                    Icons.close,
+                                    size: 11.5,
+                                    color: p.accent.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
           ),
           IconButton(
             tooltip: '扫描 SSH 主机',
@@ -1312,16 +1412,33 @@ class _OrbSidebar extends StatelessWidget {
                             vertical: 1.5,
                           ),
                           decoration: BoxDecoration(
-                            color: p.accent,
+                            color: p.accentSoft,
                             borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            'v$updateVersionBadge',
-                            style: const TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
+                            border: Border.all(
+                              color: p.accent.withValues(alpha: 0.25),
                             ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 5,
+                                height: 5,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: p.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'v$updateVersionBadge',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.accent,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
