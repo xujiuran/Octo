@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/app_settings.dart';
+import '../../core/services/launch_at_login_service.dart';
 import '../../core/services/update_service.dart';
 import '../../core/ssh/proxy_ssh_socket.dart';
 import '../../core/state/app_providers.dart';
@@ -27,6 +28,28 @@ class SettingsView extends ConsumerStatefulWidget {
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _checkingUpdate = false;
+
+  Future<void> _toggleLaunchAtLogin(bool enabled) async {
+    try {
+      await LaunchAtLoginService.setEnabled(enabled);
+      await ref
+          .read(settingsProvider.notifier)
+          .updateSettings((s) => s.copyWith(launchAtLogin: enabled));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            enabled ? '已开启开机自动启动' : '已关闭开机自动启动',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('设置开机自启动失败：$e')),
+      );
+    }
+  }
 
   Future<void> _detectSystemProxy() async {
     final detected = await ProxySshSocket.detectSystemProxy();
@@ -209,9 +232,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         ],
         const SizedBox(height: 16),
 
-        // 1. 外观与主题
+        // 1. 常规与外观
         _SettingsSection(
-          title: '外观',
+          title: '常规与外观',
           children: [
             _SettingsRow(
               title: '主题模式',
@@ -228,6 +251,24 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     .updateSettings((s) => s.copyWith(themeMode: mode)),
               ),
             ),
+            if (LaunchAtLoginService.isSupported) ...[
+              Divider(height: 1, color: p.border),
+              _SettingsRow(
+                title: '开机自动启动',
+                subtitle: Platform.isMacOS
+                    ? '登录 macOS 时自动启动 VPS Pilot（写入 LaunchAgents）'
+                    : '登录 Windows 时自动启动 VPS Pilot',
+                trailing: SizedBox(
+                  height: 28,
+                  child: FittedBox(
+                    child: Switch(
+                      value: settings.launchAtLogin,
+                      onChanged: _toggleLaunchAtLogin,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 14),

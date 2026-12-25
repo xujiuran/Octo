@@ -18,6 +18,7 @@ class AppSettings {
     this.enableMenuBar = true,
     this.statusBarMode = StatusBarDisplayMode.onlineCount,
     this.closeToMenuBar = true,
+    this.launchAtLogin = false,
     this.autoRefreshSeconds = 0,
     this.sshTimeoutSeconds = 10,
     this.updateRepo = 'xujiuran/vps-pilot',
@@ -32,6 +33,7 @@ class AppSettings {
   final bool enableMenuBar;
   final StatusBarDisplayMode statusBarMode;
   final bool closeToMenuBar;
+  final bool launchAtLogin;
 
   /// 0 means disabled; otherwise seconds (10 / 15 / 30 / 60).
   final int autoRefreshSeconds;
@@ -52,6 +54,7 @@ class AppSettings {
     bool? enableMenuBar,
     StatusBarDisplayMode? statusBarMode,
     bool? closeToMenuBar,
+    bool? launchAtLogin,
     int? autoRefreshSeconds,
     int? sshTimeoutSeconds,
     String? updateRepo,
@@ -66,6 +69,7 @@ class AppSettings {
       enableMenuBar: enableMenuBar ?? this.enableMenuBar,
       statusBarMode: statusBarMode ?? this.statusBarMode,
       closeToMenuBar: closeToMenuBar ?? this.closeToMenuBar,
+      launchAtLogin: launchAtLogin ?? this.launchAtLogin,
       autoRefreshSeconds: autoRefreshSeconds ?? this.autoRefreshSeconds,
       sshTimeoutSeconds: sshTimeoutSeconds ?? this.sshTimeoutSeconds,
       updateRepo: updateRepo ?? this.updateRepo,
@@ -82,6 +86,7 @@ class AppSettings {
         'enableMenuBar': enableMenuBar,
         'statusBarMode': statusBarMode.name,
         'closeToMenuBar': closeToMenuBar,
+        'launchAtLogin': launchAtLogin,
         'autoRefreshSeconds': autoRefreshSeconds,
         'sshTimeoutSeconds': sshTimeoutSeconds,
         'updateRepo': updateRepo,
@@ -104,6 +109,7 @@ class AppSettings {
         orElse: () => StatusBarDisplayMode.onlineCount,
       ),
       closeToMenuBar: json['closeToMenuBar'] as bool? ?? true,
+      launchAtLogin: json['launchAtLogin'] as bool? ?? false,
       autoRefreshSeconds: (json['autoRefreshSeconds'] as num?)?.toInt() ?? 0,
       sshTimeoutSeconds: (json['sshTimeoutSeconds'] as num?)?.toInt() ?? 10,
       updateRepo: json['updateRepo'] as String? ?? 'xujiuran/vps-pilot',

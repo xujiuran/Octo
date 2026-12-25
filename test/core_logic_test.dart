@@ -4,6 +4,7 @@ import 'package:vps_pilot/core/models/port_forward_rule.dart';
 import 'package:vps_pilot/core/models/quick_command.dart';
 import 'package:vps_pilot/core/models/service_models.dart';
 import 'package:vps_pilot/core/models/vps_host.dart';
+import 'package:vps_pilot/core/services/launch_at_login_service.dart';
 import 'package:vps_pilot/core/services/update_service.dart';
 import 'package:vps_pilot/core/ssh/proxy_ssh_socket.dart';
 import 'package:vps_pilot/core/ssh/ssh_pool.dart';
@@ -282,6 +283,27 @@ PING:Google DNS||8.8.8.8||||100
       expect(diff.changedServices, [('x-ui', 'active', 'failed')]);
       expect(diff.memDeltaMb, 250);
       expect(diff.latencyDeltaMs, -25);
+    });
+
+    test('builds valid macOS LaunchAgent plist and resolves app path', () {
+      expect(
+        LaunchAtLoginService.resolveMacAppPath(
+          '/Applications/VPS Pilot.app/Contents/MacOS/vps_pilot',
+        ),
+        '/Applications/VPS Pilot.app',
+      );
+      expect(
+        LaunchAtLoginService.resolveMacAppPath(
+          '/Users/demo/project/build/macos/Build/Products/Debug/vps_pilot.app/Contents/MacOS/vps_pilot',
+        ),
+        '/Applications/VPS Pilot.app',
+      );
+      final plist = LaunchAtLoginService.buildLaunchAgentPlist(
+        '/Applications/VPS Pilot.app',
+      );
+      expect(plist, contains('dev.vpspilot.vpsPilot'));
+      expect(plist, contains('/Applications/VPS Pilot.app'));
+      expect(plist, contains('<key>RunAtLoad</key>'));
     });
   });
 }
