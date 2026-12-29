@@ -104,7 +104,7 @@ class _CommandEditorDialogState extends ConsumerState<CommandEditorDialog> {
                   children: [
                     Expanded(
                       child: DropdownButtonFormField<CommandCategory>(
-                        value: _category,
+                        initialValue: _category,
                         decoration: const InputDecoration(labelText: '分类'),
                         items: CommandCategory.values
                             .map(
@@ -122,7 +122,7 @@ class _CommandEditorDialogState extends ConsumerState<CommandEditorDialog> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: DropdownButtonFormField<CommandOutputMode>(
-                        value: _outputMode,
+                        initialValue: _outputMode,
                         decoration: const InputDecoration(labelText: '展示模式'),
                         items: CommandOutputMode.values
                             .map(

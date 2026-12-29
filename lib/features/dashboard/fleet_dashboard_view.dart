@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -35,27 +34,8 @@ class FleetDashboardView extends ConsumerStatefulWidget {
 }
 
 class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
-  bool _autoRefresh = false;
   bool _showTopologyRace = false;
   bool _isRacing = false;
-  Timer? _timer;
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  void _toggleAutoRefresh(bool enabled) {
-    setState(() => _autoRefresh = enabled);
-    _timer?.cancel();
-    if (enabled) {
-      _refreshAll();
-      _timer = Timer.periodic(const Duration(seconds: 15), (_) {
-        if (mounted) _refreshAll();
-      });
-    }
-  }
 
   void _refreshAll() {
     final notifier = ref.read(metricsMapProvider.notifier);
@@ -73,6 +53,11 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final metricsMap = ref.watch(metricsMapProvider);
+    final refreshingMetrics = ref.watch(metricsRefreshingProvider);
+    // Shared with HomeShell's global refresh timer so there is only one
+    // polling loop instead of two competing ones.
+    final autoRefreshSeconds =
+        ref.watch(settingsProvider).value?.autoRefreshSeconds ?? 0;
     final hosts = widget.hosts;
 
     if (hosts.isEmpty) {
@@ -231,7 +216,9 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
               ),
               const Spacer(),
               Text(
-                '自动刷新 15s',
+                autoRefreshSeconds > 0
+                    ? '自动刷新 ${autoRefreshSeconds}s'
+                    : '自动刷新 15s',
                 style: TextStyle(fontSize: 12, color: p.textSecondary),
               ),
               const SizedBox(width: 6),
@@ -239,8 +226,16 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
                 height: 26,
                 child: FittedBox(
                   child: Switch(
-                    value: _autoRefresh,
-                    onChanged: _toggleAutoRefresh,
+                    value: autoRefreshSeconds > 0,
+                    onChanged: (enabled) {
+                      final seconds = enabled ? 15 : 0;
+                      ref
+                          .read(settingsProvider.notifier)
+                          .updateSettings(
+                            (s) => s.copyWith(autoRefreshSeconds: seconds),
+                          );
+                      if (enabled) _refreshAll();
+                    },
                   ),
                 ),
               ),
@@ -297,6 +292,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
                       child: _HostBoardCard(
                         host: host,
                         metrics: metricsMap[host.id],
+                        refreshing: refreshingMetrics.contains(host.id),
                         onRefresh: () => ref
                             .read(metricsMapProvider.notifier)
                             .refreshHost(host),
@@ -615,6 +611,7 @@ class _HostBoardCard extends StatelessWidget {
   const _HostBoardCard({
     required this.host,
     required this.metrics,
+    required this.refreshing,
     required this.onRefresh,
     required this.onOpenWorkspace,
     required this.onOpenTerminal,
@@ -623,6 +620,10 @@ class _HostBoardCard extends StatelessWidget {
 
   final VpsHost host;
   final AsyncValue<ServerMetrics>? metrics;
+
+  /// True while a newer reading is being fetched but the previous one is
+  /// still displayed.
+  final bool refreshing;
   final VoidCallback onRefresh;
   final VoidCallback onOpenWorkspace;
   final VoidCallback onOpenTerminal;
@@ -810,6 +811,7 @@ class _HostBoardCard extends StatelessWidget {
           Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
 
           // Body
+          if (refreshing) const LinearProgressIndicator(minHeight: 2),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
             child: metrics == null

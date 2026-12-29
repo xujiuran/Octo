@@ -65,6 +65,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
   String? _dismissedPillVersion;
   int _activeRefreshInterval = 0;
   bool _updatePollInitialized = false;
+  String? _lastMenuBarSignature;
 
   bool get _isDesktop =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
@@ -226,6 +227,18 @@ class _HomeShellState extends ConsumerState<HomeShell>
         }
     }
 
+    // Opening a platform channel on every rebuild is expensive; only push the
+    // menu bar state when it actually changed.
+    final signature = [
+      settings.enableMenuBar,
+      settings.closeToMenuBar,
+      title,
+      updateVersion ?? '',
+      for (final s in summaries) '${s.name}:${s.online}:${s.detail}',
+    ].join('|');
+    if (signature == _lastMenuBarSignature) return;
+    _lastMenuBarSignature = signature;
+
     StatusBarBridge.update(
       enabled: settings.enableMenuBar,
       closeToMenuBar: settings.closeToMenuBar,
@@ -351,6 +364,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
       );
       if (confirmed != true) return;
     }
+    if (!mounted) return;
 
     final width = MediaQuery.of(context).size.width;
     if (cmd.outputMode != CommandOutputMode.silent) {
@@ -393,7 +407,6 @@ class _HomeShellState extends ConsumerState<HomeShell>
     final paramMemory = ref.watch(paramMemoryProvider).value ?? const {};
     final selectedHostId = ref.watch(selectedHostIdProvider);
     final metricsMap = ref.watch(metricsMapProvider);
-    final logs = ref.watch(executionLogsProvider);
     final tunnelStates = ref.watch(tunnelStatesProvider);
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
     final availableUpdate = ref.watch(availableUpdateProvider);
@@ -511,7 +524,6 @@ class _HomeShellState extends ConsumerState<HomeShell>
                   pinnedCommands: pinnedCommands,
                   commands: filteredCommands,
                   paramMemory: paramMemory,
-                  logs: logs,
                   selectedCategory: _selectedCategory,
                   dockerCount: dockerCount,
                   activeTunnelCount: activeTunnelCount,
@@ -677,12 +689,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
         if (!isMobile && !isUltraWide)
           _BottomConsoleDock(
             isOpen: _bottomConsoleOpen,
-            logs: logs,
             onToggle: () =>
                 setState(() => _bottomConsoleOpen = !_bottomConsoleOpen),
-            onAbort: (id) =>
-                ref.read(executionLogsProvider.notifier).abort(id),
-            onClear: () => ref.read(executionLogsProvider.notifier).clear(),
           ),
       ],
     );
@@ -792,13 +800,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
                           .read(settingsProvider.notifier)
                           .updateSettings((s) => s.copyWith(themePreset: preset)),
                     ),
-                    OutputConsolePane(
-                      logs: logs,
-                      onAbort: (id) =>
-                          ref.read(executionLogsProvider.notifier).abort(id),
-                      onClear: () =>
-                          ref.read(executionLogsProvider.notifier).clear(),
-                    ),
+                    const _LogsConsolePane(),
                   ],
                 )
               : Row(
@@ -893,16 +895,9 @@ class _HomeShellState extends ConsumerState<HomeShell>
                     ),
                     if (isUltraWide) ...[
                       VerticalDivider(width: 1, color: p.border),
-                      SizedBox(
+                      const SizedBox(
                         width: 370,
-                        child: OutputConsolePane(
-                          logs: logs,
-                          onAbort: (id) => ref
-                              .read(executionLogsProvider.notifier)
-                              .abort(id),
-                          onClear: () =>
-                              ref.read(executionLogsProvider.notifier).clear(),
-                        ),
+                        child: _LogsConsolePane(),
                       ),
                     ],
                   ],
@@ -1811,14 +1806,13 @@ class _SidebarThemeChip extends StatelessWidget {
   }
 }
 
-class _WorkbenchCommandsScroll extends StatelessWidget {
+class _WorkbenchCommandsScroll extends ConsumerWidget {
   const _WorkbenchCommandsScroll({
     required this.host,
     required this.metrics,
     required this.pinnedCommands,
     required this.commands,
     required this.paramMemory,
-    required this.logs,
     required this.selectedCategory,
     required this.dockerCount,
     required this.activeTunnelCount,
@@ -1845,7 +1839,6 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
   final List<QuickCommand> pinnedCommands;
   final List<QuickCommand> commands;
   final Map<String, Map<String, String>> paramMemory;
-  final List<ExecutionLogEntry> logs;
   final CommandCategory? selectedCategory;
   final int? dockerCount;
   final int activeTunnelCount;
@@ -1867,8 +1860,9 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
   final void Function(QuickCommand, {bool forceEditParams}) onRunCommand;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final p = context.palette;
+    final logs = ref.watch(executionLogsProvider);
 
     return ListView(
       padding: const EdgeInsets.only(bottom: 18),
@@ -2065,7 +2059,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
                     children: [
                       for (var i = 0; i < commands.length; i++) ...[
                         if (i > 0) Divider(height: 1, color: p.border),
-                        _buildRow(commands[i]),
+                        _buildRow(commands[i], logs),
                       ],
                     ],
                   ),
@@ -2075,7 +2069,7 @@ class _WorkbenchCommandsScroll extends StatelessWidget {
     );
   }
 
-  Widget _buildRow(QuickCommand cmd) {
+  Widget _buildRow(QuickCommand cmd, List<ExecutionLogEntry> logs) {
     final saved = host == null
         ? const <String, String>{}
         : (paramMemory[ParamMemoryNotifier.keyOf(host!.id, cmd.id)] ??
@@ -2374,7 +2368,7 @@ class _EmptyHostBanner extends StatelessWidget {
   }
 }
 
-class _OrbHostTelemetryCard extends StatefulWidget {
+class _OrbHostTelemetryCard extends ConsumerStatefulWidget {
   const _OrbHostTelemetryCard({
     required this.host,
     required this.metrics,
@@ -2390,10 +2384,12 @@ class _OrbHostTelemetryCard extends StatefulWidget {
   final VoidCallback onEditHost;
 
   @override
-  State<_OrbHostTelemetryCard> createState() => _OrbHostTelemetryCardState();
+  ConsumerState<_OrbHostTelemetryCard> createState() =>
+      _OrbHostTelemetryCardState();
 }
 
-class _OrbHostTelemetryCardState extends State<_OrbHostTelemetryCard> {
+class _OrbHostTelemetryCardState
+    extends ConsumerState<_OrbHostTelemetryCard> {
   bool _expanded = false;
 
   String _formatMb(int mb) {
@@ -2408,6 +2404,7 @@ class _OrbHostTelemetryCardState extends State<_OrbHostTelemetryCard> {
     final p = context.palette;
     final metrics = widget.metrics;
     final host = widget.host;
+    final refreshing = ref.watch(metricsRefreshingProvider).contains(host.id);
     final statusColor = metrics == null
         ? p.textMuted
         : metrics.isLoading
@@ -2497,6 +2494,7 @@ class _OrbHostTelemetryCardState extends State<_OrbHostTelemetryCard> {
             ),
           ),
           Divider(height: 1, color: p.border),
+          if (refreshing) const LinearProgressIndicator(minHeight: 2),
           if (metrics == null || metrics.isLoading)
             const LinearProgressIndicator(minHeight: 2)
           else
@@ -3158,37 +3156,44 @@ class _CommandActionRow extends StatelessWidget {
   }
 }
 
-class _BottomConsoleDock extends StatelessWidget {
+/// Watches only the execution logs, so streamed command output never rebuilds
+/// the whole HomeShell tree.
+class _LogsConsolePane extends ConsumerWidget {
+  const _LogsConsolePane({this.onClose});
+
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return OutputConsolePane(
+      logs: ref.watch(executionLogsProvider),
+      onAbort: (id) => ref.read(executionLogsProvider.notifier).abort(id),
+      onClear: () => ref.read(executionLogsProvider.notifier).clear(),
+      onClose: onClose,
+    );
+  }
+}
+
+class _BottomConsoleDock extends ConsumerWidget {
   const _BottomConsoleDock({
     required this.isOpen,
-    required this.logs,
     required this.onToggle,
-    required this.onAbort,
-    required this.onClear,
   });
 
   final bool isOpen;
-  final List<ExecutionLogEntry> logs;
   final VoidCallback onToggle;
-  final void Function(String entryId) onAbort;
-  final VoidCallback onClear;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final p = context.palette;
     if (isOpen) {
       return SizedBox(
         height: 230,
-        child: OutputConsolePane(
-          logs: logs,
-          onAbort: onAbort,
-          onClear: onClear,
-          onClose: onToggle,
-        ),
+        child: _LogsConsolePane(onClose: onToggle),
       );
     }
 
-    final latest = logs.firstOrNull;
+    final latest = ref.watch(executionLogsProvider).firstOrNull;
     return InkWell(
       onTap: onToggle,
       child: Container(

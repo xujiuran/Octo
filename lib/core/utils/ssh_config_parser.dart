@@ -40,12 +40,12 @@ class SshConfigParser {
 
     void flush() {
       if (currentAlias == null) return;
-      if (currentAlias!.contains('*') || currentAlias!.contains('?')) return;
-      final resolvedHost = hostName ?? currentAlias!;
+      if (currentAlias.contains('*') || currentAlias.contains('?')) return;
+      final resolvedHost = hostName ?? currentAlias;
       hosts.add(
         VpsHost(
           id: _uuid.v4(),
-          name: currentAlias!,
+          name: currentAlias,
           host: resolvedHost,
           port: port,
           username: user,

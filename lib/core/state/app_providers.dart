@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
@@ -363,20 +365,62 @@ final selectedHostIdProvider =
   SelectedHostIdNotifier.new,
 );
 
+/// Host ids whose metrics are currently being re-probed while a previous
+/// reading is still on screen. Kept apart from [metricsMapProvider] so a
+/// refresh never downgrades the last good reading to a loading placeholder.
+class MetricsRefreshingNotifier extends Notifier<Set<String>> {
+  @override
+  Set<String> build() => const {};
+
+  void mark(String hostId, bool refreshing) {
+    final has = state.contains(hostId);
+    if (refreshing == has) return;
+    state = refreshing
+        ? {...state, hostId}
+        : ({...state}..remove(hostId));
+  }
+}
+
+final metricsRefreshingProvider =
+    NotifierProvider<MetricsRefreshingNotifier, Set<String>>(
+  MetricsRefreshingNotifier.new,
+);
+
 class MetricsMapNotifier
     extends Notifier<Map<String, AsyncValue<ServerMetrics>>> {
+  /// Monotonic per-host request counter so an older, slower SSH probe can
+  /// never overwrite the result of a newer one.
+  final Map<String, int> _requestSeq = {};
+
   @override
   Map<String, AsyncValue<ServerMetrics>> build() => const {};
 
   Future<void> refreshHost(VpsHost host) async {
-    state = {...state, host.id: const AsyncLoading()};
+    final token = (_requestSeq[host.id] ?? 0) + 1;
+    _requestSeq[host.id] = token;
+
+    // Keep the last good reading on screen while re-probing so the dashboard
+    // doesn't flash back to loading placeholders on every auto-refresh tick.
+    // Only a first probe (no reading yet) shows the loading state.
+    final hasReading = state[host.id]?.hasValue == true;
+    if (!hasReading) {
+      state = {...state, host.id: const AsyncLoading<ServerMetrics>()};
+    }
+    final refreshing = ref.read(metricsRefreshingProvider.notifier);
+    refreshing.mark(host.id, true);
     try {
       final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
       final metrics =
           await ref.read(sshPoolProvider).fetchMetrics(host, secret);
+      if (_requestSeq[host.id] != token) return;
       state = {...state, host.id: AsyncData(metrics)};
     } catch (e, st) {
+      if (_requestSeq[host.id] != token) return;
       state = {...state, host.id: AsyncError(e, st)};
+    } finally {
+      if (_requestSeq[host.id] == token) {
+        refreshing.mark(host.id, false);
+      }
     }
   }
 }
@@ -696,11 +740,20 @@ class ExecutionLogEntry {
 
 class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
   static const _uuid = Uuid();
+
+  /// Output chunks arrive many times per second; coalescing them into a few
+  /// state updates per second keeps the output console smooth during floods.
+  static const _chunkFlushInterval = Duration(milliseconds: 60);
   final Map<String, RunningCommandController> _activeControllers = {};
+  final Set<Timer> _flushTimers = {};
 
   @override
   List<ExecutionLogEntry> build() {
     ref.onDispose(() {
+      for (final t in _flushTimers) {
+        t.cancel();
+      }
+      _flushTimers.clear();
       for (final c in _activeControllers.values) {
         c.abort();
       }
@@ -758,6 +811,33 @@ class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
       ];
     }
 
+    // Batch streamed stdout/stderr chunks so a chatty command doesn't trigger
+    // an app rebuild for every single packet.
+    final pendingOutput = StringBuffer();
+    Timer? flushTimer;
+
+    void flushPendingOutput() {
+      final timer = flushTimer;
+      if (timer != null) {
+        timer.cancel();
+        _flushTimers.remove(timer);
+        flushTimer = null;
+      }
+      if (pendingOutput.isEmpty) return;
+      final delta = pendingOutput.toString();
+      pendingOutput.clear();
+      updateEntry((e) => e.copyWith(output: '${e.output}$delta'));
+    }
+
+    void enqueueOutput(String chunk) {
+      if (chunk.isEmpty) return;
+      pendingOutput.write(chunk);
+      if (flushTimer != null) return;
+      final timer = Timer(_chunkFlushInterval, flushPendingOutput);
+      flushTimer = timer;
+      _flushTimers.add(timer);
+    }
+
     try {
       ref.read(opsStatsProvider.notifier).recordCommandRun(shellCommand);
       final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
@@ -766,10 +846,9 @@ class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
         secret: secret,
         command: shellCommand,
         onStarted: (ctrl) => _activeControllers[entryId] = ctrl,
-        onChunk: (chunk) {
-          updateEntry((e) => e.copyWith(output: '${e.output}$chunk'));
-        },
+        onChunk: enqueueOutput,
       );
+      flushPendingOutput();
       updateEntry(
         (e) => e.copyWith(
           isRunning: false,
@@ -779,6 +858,7 @@ class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
         ),
       );
     } catch (e) {
+      flushPendingOutput();
       updateEntry(
         (entry) => entry.copyWith(
           isRunning: false,
@@ -788,6 +868,12 @@ class ExecutionLogsNotifier extends Notifier<List<ExecutionLogEntry>> {
         ),
       );
     } finally {
+      final timer = flushTimer;
+      if (timer != null) {
+        timer.cancel();
+        _flushTimers.remove(timer);
+        flushTimer = null;
+      }
       _activeControllers.remove(entryId);
     }
 
