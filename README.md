@@ -45,5 +45,6 @@ flutter run -d macos    # 或 windows / android 设备
 
 ```bash
 flutter analyze
-dart test test/core_logic_test.dart
+dart test test/core_logic_test.dart        # 纯核心逻辑单测
+flutter test test/state_behavior_test.dart test/widget_test.dart
 ```

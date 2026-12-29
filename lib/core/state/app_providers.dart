@@ -407,7 +407,7 @@ class MetricsMapNotifier
       state = {...state, host.id: const AsyncLoading<ServerMetrics>()};
     }
     final refreshing = ref.read(metricsRefreshingProvider.notifier);
-    refreshing.mark(host.id, true);
+    if (hasReading) refreshing.mark(host.id, true);
     try {
       final secret = await ref.read(appStorageProvider).loadHostSecret(host.id);
       final metrics =
@@ -418,7 +418,7 @@ class MetricsMapNotifier
       if (_requestSeq[host.id] != token) return;
       state = {...state, host.id: AsyncError(e, st)};
     } finally {
-      if (_requestSeq[host.id] == token) {
+      if (hasReading && _requestSeq[host.id] == token) {
         refreshing.mark(host.id, false);
       }
     }
