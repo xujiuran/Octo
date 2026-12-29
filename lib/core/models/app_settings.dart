@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../ssh/proxy_ssh_socket.dart';
 import '../theme/app_theme.dart';
