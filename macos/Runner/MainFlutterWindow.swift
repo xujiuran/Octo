@@ -12,9 +12,15 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
-    let windowFrame = self.frame
     self.contentViewController = flutterViewController
-    self.setFrame(windowFrame, display: true)
+
+    let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let targetW = min(1440.0, visible.width - 32.0)
+    let targetH = min(900.0, visible.height - 32.0)
+    let targetX = visible.origin.x + (visible.width - targetW) / 2.0
+    let targetY = visible.origin.y + (visible.height - targetH) / 2.0
+    self.setFrame(NSRect(x: targetX, y: targetY, width: targetW, height: targetH), display: true)
+
     self.title = "Octo"
     self.titleVisibility = .hidden
     self.titlebarAppearsTransparent = true

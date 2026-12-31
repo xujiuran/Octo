@@ -1,15 +1,19 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/models/host_snapshot.dart';
+import '../../core/models/port_forward_rule.dart';
+import '../../core/models/quick_command.dart';
 import '../../core/models/server_metrics.dart';
 import '../../core/models/vps_host.dart';
+import '../../core/ssh/tunnel_manager.dart';
 import '../../core/state/app_providers.dart';
 import '../../core/theme/app_theme.dart';
 import '../network/fleet_race_view.dart';
-import '../pet/cyber_pet_widget.dart';
 
 class FleetDashboardView extends ConsumerStatefulWidget {
   const FleetDashboardView({
@@ -20,6 +24,8 @@ class FleetDashboardView extends ConsumerStatefulWidget {
     required this.onEditHost,
     required this.onScanHost,
     required this.onAddHost,
+    this.onRunQuickCommand,
+    this.onOpenTunnels,
   });
 
   final List<VpsHost> hosts;
@@ -28,6 +34,8 @@ class FleetDashboardView extends ConsumerStatefulWidget {
   final void Function(VpsHost host) onEditHost;
   final VoidCallback onScanHost;
   final VoidCallback onAddHost;
+  final void Function(VpsHost host, QuickCommand command)? onRunQuickCommand;
+  final void Function(VpsHost host)? onOpenTunnels;
 
   @override
   ConsumerState<FleetDashboardView> createState() => _FleetDashboardViewState();
@@ -35,7 +43,6 @@ class FleetDashboardView extends ConsumerStatefulWidget {
 
 class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
   bool _showTopologyRace = false;
-  bool _isRacing = false;
 
   void _refreshAll() {
     final notifier = ref.read(metricsMapProvider.notifier);
@@ -49,15 +56,46 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
     return '${mb}M';
   }
 
+  VpsHost? _resolvePrimaryHost(
+    List<VpsHost> hosts,
+    Map<String, AsyncValue<ServerMetrics>> metricsMap,
+  ) {
+    if (hosts.isEmpty) return null;
+    final selectedId = ref.read(selectedHostIdProvider);
+    if (selectedId != null) {
+      final match = hosts.where((h) => h.id == selectedId).firstOrNull;
+      if (match != null) return match;
+    }
+    for (final h in hosts) {
+      if (metricsMap[h.id]?.value != null) return h;
+    }
+    return hosts.first;
+  }
+
+  Future<void> _openLocalUrl(String url) async {
+    try {
+      if (Platform.isMacOS) {
+        await Process.run('open', [url]);
+      } else if (Platform.isWindows) {
+        await Process.run('cmd', ['/c', 'start', '', url]);
+      } else if (Platform.isLinux) {
+        await Process.run('xdg-open', [url]);
+      }
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     final metricsMap = ref.watch(metricsMapProvider);
     final refreshingMetrics = ref.watch(metricsRefreshingProvider);
-    // Shared with HomeShell's global refresh timer so there is only one
-    // polling loop instead of two competing ones.
     final autoRefreshSeconds =
         ref.watch(settingsProvider).value?.autoRefreshSeconds ?? 0;
+    final stats = ref.watch(opsStatsProvider).value ?? const OpsStats();
+    final commands = ref.watch(commandsProvider).value ?? const <QuickCommand>[];
+    final portForwards =
+        ref.watch(portForwardsProvider).value ?? const <PortForwardRule>[];
+    final tunnelStates = ref.watch(tunnelStatesProvider);
     final hosts = widget.hosts;
 
     if (hosts.isEmpty) {
@@ -67,22 +105,30 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(p.icons.dashboard, size: 42, color: p.textMuted),
-              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.asset(
+                  'assets/icon/app_icon.png',
+                  width: 56,
+                  height: 56,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(height: 14),
               Text(
-                '暂无监控主机',
+                'Octo 驾驶舱已就位',
                 style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
                   color: p.textPrimary,
                 ),
               ),
               const SizedBox(height: 6),
               Text(
-                '扫描本机 SSH 配置或添加 VPS 后，可在此一屏总览所有节点状态',
+                '扫描本机 SSH 配置或手动添加 VPS，即可一屏总览节点拓扑与实时指标',
                 style: TextStyle(fontSize: 12.5, color: p.textMuted),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 18),
               Wrap(
                 spacing: 10,
                 children: [
@@ -105,181 +151,206 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
     }
 
     var onlineCount = 0;
+    var offlineCount = 0;
+    var highLoadCount = 0;
     var totalDockerRunning = 0;
     var totalDockerAll = 0;
     var totalMemUsedMb = 0;
     var totalMemTotalMb = 0;
-    var totalLatencyMs = 0;
     var totalRxBytes = 0;
     var totalTxBytes = 0;
 
     for (final h in hosts) {
-      final m = metricsMap[h.id]?.value;
+      final entry = metricsMap[h.id];
+      final m = entry?.value;
       if (m != null) {
         onlineCount++;
         totalDockerRunning += m.dockerRunning;
         totalDockerAll += m.dockerTotal;
         totalMemUsedMb += m.memUsedMb;
         totalMemTotalMb += m.memTotalMb;
-        totalLatencyMs += m.latencyMs;
         totalRxBytes += m.rxBytes;
         totalTxBytes += m.txBytes;
+        if (m.cpuPercent > 0.80 || m.memPercent > 0.85) {
+          highLoadCount++;
+        }
+      } else if (entry?.hasError == true) {
+        offlineCount++;
       }
     }
 
-    final avgLatency =
-        onlineCount > 0 ? (totalLatencyMs / onlineCount).round() : 0;
-    final onlineRatio = hosts.isEmpty ? 0.0 : onlineCount / hosts.length;
-    final memRatio =
-        totalMemTotalMb > 0 ? (totalMemUsedMb / totalMemTotalMb) : 0.0;
-    final totalTraffic = totalRxBytes + totalTxBytes;
-    final txRatio = totalTraffic > 0 ? totalTxBytes / totalTraffic : 0.5;
+    final onlinePct =
+        hosts.isEmpty ? 0 : ((onlineCount / hosts.length) * 100).round();
+    final primaryHost = _resolvePrimaryHost(hosts, metricsMap);
+    final pinnedCommands = commands.where((c) => c.pinned).take(4).toList();
+    final quickCommands = pinnedCommands.isNotEmpty
+        ? pinnedCommands
+        : commands.take(3).toList();
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
       children: [
-        // Dashboard header bar (responsive, zero horizontal overflow)
-        Row(
+        // Top Header Bar
+        Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _showTopologyRace ? '拓扑与延迟赛马' : 'Bento 驾驶舱',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.35,
+                    color: p.textPrimary,
+                  ),
+                ),
+                Text(
+                  '共 ${hosts.length} 台节点 · 零 Agent 纯 SSH 实时采集',
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (!_showTopologyRace) ...[
                   Text(
-                    '节点监控看板',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.3,
-                      color: p.textPrimary,
+                    autoRefreshSeconds > 0
+                        ? '自动刷新 ${autoRefreshSeconds}s'
+                        : '自动刷新',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                  SizedBox(
+                    height: 24,
+                    child: FittedBox(
+                      child: Switch(
+                        value: autoRefreshSeconds > 0,
+                        onChanged: (enabled) {
+                          final seconds = enabled ? 15 : 0;
+                          ref
+                              .read(settingsProvider.notifier)
+                              .updateSettings(
+                                (s) => s.copyWith(autoRefreshSeconds: seconds),
+                              );
+                          if (enabled) _refreshAll();
+                        },
+                      ),
                     ),
                   ),
-                  Text(
-                    '共 ${hosts.length} 台主机 · 实时通过 SSH 采集，无需服务端 Agent',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: p.textMuted),
+                  FilledButton.icon(
+                    onPressed: _refreshAll,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 30),
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                    ),
+                    icon: const Icon(Icons.refresh, size: 14),
+                    label: const Text('刷新全部', style: TextStyle(fontSize: 12)),
                   ),
                 ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            Container(
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                color: p.surfaceSubtle,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: p.border),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _BoardModePill(
-                    label: '监控卡片',
-                    selected: !_showTopologyRace,
-                    onTap: () => setState(() => _showTopologyRace = false),
+                Container(
+                  padding: const EdgeInsets.all(2.5),
+                  decoration: BoxDecoration(
+                    color: p.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: p.border),
                   ),
-                  _BoardModePill(
-                    label: '拓扑与赛马',
-                    selected: _showTopologyRace,
-                    onTap: () => setState(() => _showTopologyRace = true),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _BoardModePill(
+                        label: '驾驶舱',
+                        selected: !_showTopologyRace,
+                        onTap: () => setState(() => _showTopologyRace = false),
+                      ),
+                      _BoardModePill(
+                        label: '拓扑与赛马',
+                        selected: _showTopologyRace,
+                        onTap: () => setState(() => _showTopologyRace = true),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ],
         ),
-        const SizedBox(height: 12),
-
-        // Anthropomorphic Ops Companion Banner
-        CyberPetBanner(hosts: hosts, isRacing: _isRacing),
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
 
         if (_showTopologyRace)
           FleetRaceView(
             hosts: hosts,
             onOpenHost: widget.onOpenHost,
-            onRacingChanged: (v) {
-              if (mounted) setState(() => _isRacing = v);
-            },
           )
         else ...[
-          Row(
-            children: [
-              Text(
-                '实时概览',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: p.textSecondary,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                autoRefreshSeconds > 0
-                    ? '自动刷新 ${autoRefreshSeconds}s'
-                    : '自动刷新 15s',
-                style: TextStyle(fontSize: 12, color: p.textSecondary),
-              ),
-              const SizedBox(width: 6),
-              SizedBox(
-                height: 26,
-                child: FittedBox(
-                  child: Switch(
-                    value: autoRefreshSeconds > 0,
-                    onChanged: (enabled) {
-                      final seconds = enabled ? 15 : 0;
-                      ref
-                          .read(settingsProvider.notifier)
-                          .updateSettings(
-                            (s) => s.copyWith(autoRefreshSeconds: seconds),
-                          );
-                      if (enabled) _refreshAll();
-                    },
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              FilledButton.icon(
-                onPressed: _refreshAll,
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 29),
-                  padding: const EdgeInsets.symmetric(horizontal: 11),
-                ),
-                icon: const Icon(Icons.refresh, size: 14),
-                label: const Text('刷新全部', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-
-          // Unified Single-Row Hairline Telemetry Strip (wraps to 2x2 on narrow widths)
-          _UnifiedKpiStrip(
-            onlineCount: onlineCount,
-            totalHosts: hosts.length,
-            onlineRatio: onlineRatio,
-            memLabel: totalMemTotalMb > 0
-                ? '${_formatMb(totalMemUsedMb)} / ${_formatMb(totalMemTotalMb)}'
-                : '-',
-            memSub: totalMemTotalMb > 0
-                ? '集群平均利用率 ${(memRatio * 100).toStringAsFixed(0)}%'
-                : '等待采集',
-            memRatio: totalMemTotalMb > 0 ? memRatio : null,
-            dockerLabel: totalDockerAll > 0
-                ? '$totalDockerRunning / $totalDockerAll'
-                : '$totalDockerRunning',
-            dockerSub: avgLatency > 0 ? '平均响应 ${avgLatency}ms' : '跨节点汇总',
-            txLabel: '↑ ${ServerMetrics.formatBytes(totalTxBytes)}',
-            rxSub: '↓ ${ServerMetrics.formatBytes(totalRxBytes)}',
-            txRatio: txRatio,
-          ),
-          const SizedBox(height: 16),
-
-          // Per-host command deck cards grid
+          // 1. Hero Bento Row (5:7 Golden Split: Octo Cluster Health + Embedded Live Topology)
           LayoutBuilder(
             builder: (ctx, constraints) {
-              final cols = constraints.maxWidth >= 760 ? 2 : 1;
-              const gap = 12.0;
+              final wide = constraints.maxWidth >= 680;
+              final heroHealthCard = _BentoClusterHeroCard(
+                expandHeight: wide,
+                onlineCount: onlineCount,
+                offlineCount: offlineCount,
+                highLoadCount: highLoadCount,
+                totalHosts: hosts.length,
+                onlinePct: onlinePct,
+                memText: totalMemTotalMb > 0
+                    ? '${_formatMb(totalMemUsedMb)} / ${_formatMb(totalMemTotalMb)}'
+                    : '等待采集',
+                dockerText: totalDockerAll > 0
+                    ? '$totalDockerRunning / $totalDockerAll'
+                    : '$totalDockerRunning',
+                txText: '↑ ${ServerMetrics.formatBytes(totalTxBytes)}',
+                rxText: '↓ ${ServerMetrics.formatBytes(totalRxBytes)}',
+                commandsRun: stats.commandsRun,
+                linesSaved: stats.linesSaved,
+              );
+              final heroTopoCard = _BentoLiveTopologyCard(
+                hosts: hosts,
+                metricsMap: metricsMap,
+                onStartRace: () => setState(() => _showTopologyRace = true),
+                onTapHost: widget.onOpenHost,
+              );
+
+              if (wide) {
+                return SizedBox(
+                  height: 258,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(flex: 5, child: heroHealthCard),
+                      const SizedBox(width: 14),
+                      Expanded(flex: 7, child: heroTopoCard),
+                    ],
+                  ),
+                );
+              }
+              return Column(
+                children: [
+                  heroHealthCard,
+                  const SizedBox(height: 12),
+                  SizedBox(height: 242, child: heroTopoCard),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 14),
+
+          // 2. Host Matrix (3 columns on desktop, 2 on medium, 1 on mobile)
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final cols = constraints.maxWidth >= 740
+                  ? 3
+                  : constraints.maxWidth >= 500
+                      ? 2
+                      : 1;
+              const gap = 14.0;
               final cardWidth =
                   (constraints.maxWidth - gap * (cols - 1)) / cols;
               return Wrap(
@@ -289,7 +360,7 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
                   for (final host in hosts)
                     SizedBox(
                       width: cardWidth,
-                      child: _HostBoardCard(
+                      child: _BentoHostCard(
                         host: host,
                         metrics: metricsMap[host.id],
                         refreshing: refreshingMetrics.contains(host.id),
@@ -305,6 +376,39 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
               );
             },
           ),
+          const SizedBox(height: 14),
+
+          // 3. Bottom 「触手速达」Quick Commands & Active Tunnels Dock
+          if (primaryHost != null &&
+              (quickCommands.isNotEmpty || portForwards.isNotEmpty))
+            _TentacleQuickDock(
+              primaryHost: primaryHost,
+              quickCommands: quickCommands,
+              portForwards: portForwards,
+              tunnelStates: tunnelStates,
+              onRunCommand: (cmd) {
+                if (widget.onRunQuickCommand != null) {
+                  widget.onRunQuickCommand!(primaryHost, cmd);
+                } else {
+                  widget.onOpenHost(primaryHost);
+                }
+              },
+              onTapTunnel: (rule, running) {
+                if (running) {
+                  final boundPort =
+                      tunnelStates[rule.id]?.boundLocalPort ?? rule.localPort;
+                  final scheme = rule.useHttps ? 'https' : 'http';
+                  final suffix = rule.path.isEmpty
+                      ? ''
+                      : (rule.path.startsWith('/') ? rule.path : '/${rule.path}');
+                  _openLocalUrl('$scheme://127.0.0.1:$boundPort$suffix');
+                } else if (widget.onOpenTunnels != null) {
+                  widget.onOpenTunnels!(primaryHost);
+                } else {
+                  widget.onOpenHost(primaryHost);
+                }
+              },
+            ),
         ],
       ],
     );
@@ -314,27 +418,27 @@ class _FleetDashboardViewState extends ConsumerState<FleetDashboardView> {
 class _GlassCard extends StatelessWidget {
   const _GlassCard({
     required this.child,
-    this.borderRadius = 12,
-    this.accentTint,
+    this.padding,
   });
 
   final Widget child;
-  final double borderRadius;
-  final Color? accentTint;
+  final EdgeInsetsGeometry? padding;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    const radius = 13.0;
     final inner = Container(
+      padding: padding,
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(borderRadius),
+        borderRadius: BorderRadius.circular(radius),
         border: Border.all(color: p.border),
         boxShadow: p.isDarkWorkspace
             ? null
             : [
                 BoxShadow(
-                  color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                  color: const Color(0xFF0F172A).withValues(alpha: 0.035),
                   blurRadius: 10,
                   offset: const Offset(0, 2),
                 ),
@@ -345,226 +449,10 @@ class _GlassCard extends StatelessWidget {
 
     if (!p.hasGlassWallpaper) return inner;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(borderRadius),
+      borderRadius: BorderRadius.circular(radius),
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
         child: inner,
-      ),
-    );
-  }
-}
-
-class _UnifiedKpiStrip extends StatelessWidget {
-  const _UnifiedKpiStrip({
-    required this.onlineCount,
-    required this.totalHosts,
-    required this.onlineRatio,
-    required this.memLabel,
-    required this.memSub,
-    required this.memRatio,
-    required this.dockerLabel,
-    required this.dockerSub,
-    required this.txLabel,
-    required this.rxSub,
-    required this.txRatio,
-  });
-
-  final int onlineCount;
-  final int totalHosts;
-  final double onlineRatio;
-  final String memLabel;
-  final String memSub;
-  final double? memRatio;
-  final String dockerLabel;
-  final String dockerSub;
-  final String txLabel;
-  final String rxSub;
-  final double txRatio;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    final cells = [
-      _StripKpiCell(
-        label: '在线节点',
-        value: '$onlineCount / $totalHosts',
-        valueColor: onlineCount > 0 ? p.success : p.textPrimary,
-        footer: onlineCount == totalHosts ? '全部节点在线' : '点击刷新探测全部',
-        badgeText: '${(onlineRatio * 100).round()}%',
-        badgeColor: p.success,
-      ),
-      _StripKpiCell(
-        label: '总内存占用',
-        value: memLabel,
-        footer: memSub,
-        badgeText: memRatio != null ? '${(memRatio! * 100).round()}%' : null,
-        badgeColor: p.accent,
-      ),
-      _StripKpiCell(
-        label: 'Docker 运行中',
-        value: dockerLabel,
-        footer: dockerSub,
-        badgeText: 'CONTAINERS',
-        badgeColor: p.secondaryAccent,
-      ),
-      _StripKpiCell(
-        label: '累计流量汇总',
-        value: txLabel,
-        footer: rxSub,
-        dualBarRatio: txRatio,
-      ),
-    ];
-
-    return _GlassCard(
-      borderRadius: 12,
-      child: LayoutBuilder(
-        builder: (ctx, constraints) {
-          if (constraints.maxWidth >= 680) {
-            return IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < cells.length; i++) ...[
-                    Expanded(child: cells[i]),
-                    if (i < cells.length - 1)
-                      VerticalDivider(width: 1, color: p.border),
-                  ],
-                ],
-              ),
-            );
-          }
-          return Column(
-            children: [
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: cells[0]),
-                    VerticalDivider(width: 1, color: p.border),
-                    Expanded(child: cells[1]),
-                  ],
-                ),
-              ),
-              Divider(height: 1, color: p.border),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: cells[2]),
-                    VerticalDivider(width: 1, color: p.border),
-                    Expanded(child: cells[3]),
-                  ],
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _StripKpiCell extends StatelessWidget {
-  const _StripKpiCell({
-    required this.label,
-    required this.value,
-    required this.footer,
-    this.valueColor,
-    this.badgeText,
-    this.badgeColor,
-    this.dualBarRatio,
-  });
-
-  final String label;
-  final String value;
-  final String footer;
-  final Color? valueColor;
-  final String? badgeText;
-  final Color? badgeColor;
-  final double? dualBarRatio;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: p.textMuted,
-                  ),
-                ),
-              ),
-              if (badgeText != null)
-                Text(
-                  badgeText!,
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: badgeColor ?? p.textMuted,
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 18.5,
-              fontWeight: FontWeight.w700,
-              letterSpacing: -0.4,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: valueColor ?? p.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            footer,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: p.textMuted,
-            ),
-          ),
-          if (dualBarRatio != null) ...[
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(99),
-              child: SizedBox(
-                height: 4,
-                child: Row(
-                  children: [
-                    Expanded(
-                      flex: (dualBarRatio! * 100).round().clamp(5, 95),
-                      child: Container(color: p.accent),
-                    ),
-                    const SizedBox(width: 2),
-                    Expanded(
-                      flex: ((1 - dualBarRatio!) * 100).round().clamp(5, 95),
-                      child: Container(color: p.secondaryAccent),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -588,7 +476,7 @@ class _BoardModePill extends StatelessWidget {
       borderRadius: BorderRadius.circular(6),
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
         decoration: BoxDecoration(
           color: selected ? p.surface : Colors.transparent,
           borderRadius: BorderRadius.circular(6),
@@ -599,7 +487,7 @@ class _BoardModePill extends StatelessWidget {
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? p.accent : p.textMuted,
+            color: selected ? p.textPrimary : p.textMuted,
           ),
         ),
       ),
@@ -607,8 +495,668 @@ class _BoardModePill extends StatelessWidget {
   }
 }
 
-class _HostBoardCard extends StatelessWidget {
-  const _HostBoardCard({
+/// Left Hero Bento Card: Octo identity + live availability + 2x2 cluster metrics.
+class _BentoClusterHeroCard extends StatelessWidget {
+  const _BentoClusterHeroCard({
+    this.expandHeight = false,
+    required this.onlineCount,
+    required this.offlineCount,
+    required this.highLoadCount,
+    required this.totalHosts,
+    required this.onlinePct,
+    required this.memText,
+    required this.dockerText,
+    required this.txText,
+    required this.rxText,
+    required this.commandsRun,
+    required this.linesSaved,
+  });
+
+  final bool expandHeight;
+  final int onlineCount;
+  final int offlineCount;
+  final int highLoadCount;
+  final int totalHosts;
+  final int onlinePct;
+  final String memText;
+  final String dockerText;
+  final String txText;
+  final String rxText;
+  final int commandsRun;
+  final int linesSaved;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final Color statusColor;
+    final String statusText;
+    if (offlineCount > 0) {
+      statusColor = p.danger;
+      statusText = '$onlineCount / $totalHosts 在线 · $offlineCount 台离线';
+    } else if (highLoadCount > 0) {
+      statusColor = p.warning;
+      statusText = '$onlineCount / $totalHosts 在线 · $highLoadCount 台高负载';
+    } else if (onlineCount > 0) {
+      statusColor = p.success;
+      statusText = '$onlineCount / $totalHosts 节点全部在线';
+    } else {
+      statusColor = p.textMuted;
+      statusText = '共托管 $totalHosts 台节点 · 等待探测';
+    }
+
+    return _GlassCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        mainAxisSize: expandHeight ? MainAxisSize.max : MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 52,
+                    height: 52,
+                    decoration: BoxDecoration(
+                      color: p.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(13),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Image.asset(
+                        'assets/icon/app_icon.png',
+                        width: 52,
+                        height: 52,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: -2,
+                    bottom: -2,
+                    child: Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: statusColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: p.surface, width: 2),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 6.5,
+                          height: 6.5,
+                          decoration: BoxDecoration(
+                            color: statusColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            statusText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: statusColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      onlineCount > 0 ? '$onlinePct%' : '—',
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 28,
+                        fontWeight: FontWeight.w800,
+                        height: 1.05,
+                        letterSpacing: -0.8,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      commandsRun > 0
+                          ? '已一键执行 $commandsRun 次 · 少敲 $linesSaved 行命令'
+                          : 'Octo 伴航运行中 · 随时执行快捷指令',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (expandHeight)
+            const Spacer()
+          else
+            const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: _MiniMetricBox(
+                  label: '集群总内存',
+                  value: memText,
+                  valueColor: p.textPrimary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _MiniMetricBox(
+                  label: 'Docker 运行中',
+                  value: dockerText,
+                  valueColor: p.secondaryAccent,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _MiniMetricBox(
+                  label: '累计出站流量',
+                  value: txText,
+                  valueColor: p.accent,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _MiniMetricBox(
+                  label: '累计入站流量',
+                  value: rxText,
+                  valueColor: p.success,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MiniMetricBox extends StatelessWidget {
+  const _MiniMetricBox({
+    required this.label,
+    required this.value,
+    required this.valueColor,
+  });
+
+  final String label;
+  final String value;
+  final Color valueColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+      decoration: BoxDecoration(
+        color: p.surfaceSubtle,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: p.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 10.5, color: p.textMuted),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: valueColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Right Hero Bento Card: Embedded live 45°/90° transit-line mesh topology.
+class _BentoLiveTopologyCard extends StatefulWidget {
+  const _BentoLiveTopologyCard({
+    required this.hosts,
+    required this.metricsMap,
+    required this.onStartRace,
+    required this.onTapHost,
+  });
+
+  final List<VpsHost> hosts;
+  final Map<String, AsyncValue<ServerMetrics>> metricsMap;
+  final VoidCallback onStartRace;
+  final void Function(VpsHost host) onTapHost;
+
+  @override
+  State<_BentoLiveTopologyCard> createState() => _BentoLiveTopologyCardState();
+}
+
+class _BentoLiveTopologyCardState extends State<_BentoLiveTopologyCard>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulseCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2400),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _pulseCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final visibleHosts = widget.hosts.take(5).toList();
+
+    // Identify lowest-latency online host for subtle highlight
+    String? fastestId;
+    int? bestMs;
+    for (final h in visibleHosts) {
+      final ms = widget.metricsMap[h.id]?.value?.latencyMs;
+      if (ms != null && (bestMs == null || ms < bestMs)) {
+        bestMs = ms;
+        fastestId = h.id;
+      }
+    }
+
+    return _GlassCard(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '实时节点拓扑与链路延迟',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      '45°/90° 规整拓扑 · 点击右侧按钮进入全节点测速赛马',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: widget.onStartRace,
+                style: FilledButton.styleFrom(
+                  backgroundColor: p.secondaryAccent,
+                  minimumSize: const Size(0, 30),
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                ),
+                icon: const Icon(Icons.flag_rounded, size: 14),
+                label: const Text('全节点赛马', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (ctx, constraints) {
+                final sz = Size(constraints.maxWidth, constraints.maxHeight);
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (details) {
+                    final hit = _hitTestNode(
+                      details.localPosition,
+                      sz,
+                      visibleHosts,
+                    );
+                    if (hit != null) widget.onTapHost(hit);
+                  },
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: p.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: AnimatedBuilder(
+                      animation: _pulseCtrl,
+                      builder: (_, __) => CustomPaint(
+                        size: sz,
+                        painter: _BentoTopologyPainter(
+                          hosts: visibleHosts,
+                          metricsMap: widget.metricsMap,
+                          fastestId: fastestId,
+                          t: _pulseCtrl.value,
+                          palette: p,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  VpsHost? _hitTestNode(Offset tap, Size size, List<VpsHost> hosts) {
+    final midX = size.width * 0.5;
+    final count = hosts.length;
+    for (var i = 0; i < count; i++) {
+      final y = count == 1
+          ? size.height * 0.5
+          : 28.0 + (size.height - 56.0) * (i / (count - 1));
+      final rect = Rect.fromCenter(
+        center: Offset(midX, y),
+        width: 116,
+        height: 36,
+      );
+      if (rect.contains(tap)) return hosts[i];
+    }
+    return null;
+  }
+}
+
+class _BentoTopologyPainter extends CustomPainter {
+  _BentoTopologyPainter({
+    required this.hosts,
+    required this.metricsMap,
+    required this.fastestId,
+    required this.t,
+    required this.palette,
+  });
+
+  final List<VpsHost> hosts;
+  final Map<String, AsyncValue<ServerMetrics>> metricsMap;
+  final String? fastestId;
+  final double t;
+  final AppColors palette;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (hosts.isEmpty || size.width < 160 || size.height < 80) return;
+    final leftCenter = Offset(58, size.height * 0.5);
+    final rightCenter = Offset(size.width - 62, size.height * 0.5);
+    final midX = size.width * 0.5;
+    final count = hosts.length;
+
+    for (var i = 0; i < count; i++) {
+      final h = hosts[i];
+      final y = count == 1
+          ? size.height * 0.5
+          : 28.0 + (size.height - 56.0) * (i / (count - 1));
+      final pos = Offset(midX, y);
+      final entry = metricsMap[h.id];
+      final ms = entry?.value?.latencyMs;
+      final hasErr = entry?.hasError == true;
+      final isFastest = h.id == fastestId;
+
+      final linkColor = hasErr
+          ? palette.danger
+          : ms == null
+              ? palette.borderStrong
+              : ms < 160
+                  ? palette.success
+                  : ms < 320
+                      ? palette.accent
+                      : palette.warning;
+
+      final linePaint = Paint()
+        ..color = linkColor.withValues(alpha: isFastest ? 0.85 : 0.55)
+        ..strokeWidth = isFastest ? 2.1 : 1.5
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke;
+
+      final leftStart = Offset(leftCenter.dx + 40, leftCenter.dy);
+      final leftEnd = Offset(pos.dx - 54, pos.dy);
+      final leftPts = _transitPolyline(leftStart, leftEnd);
+      _drawPolyline(canvas, leftPts, linePaint);
+
+      final rightStart = Offset(pos.dx + 54, pos.dy);
+      final rightEnd = Offset(rightCenter.dx - 42, rightCenter.dy);
+      final rightPts = _transitPolyline(rightStart, rightEnd);
+      _drawPolyline(canvas, rightPts, linePaint);
+
+      if (!hasErr) {
+        final speed = ms == null
+            ? 0.9
+            : (240.0 / math.max(60.0, ms.toDouble())).clamp(0.65, 2.0);
+        final phase = (t * speed + i * 0.31) % 1.0;
+        final pulseColor = isFastest ? palette.success : palette.accent;
+        canvas.drawCircle(
+          _samplePolyline(leftPts, phase),
+          3.2,
+          Paint()..color = pulseColor,
+        );
+        canvas.drawCircle(
+          _samplePolyline(rightPts, (phase + 0.5) % 1.0),
+          2.8,
+          Paint()..color = pulseColor.withValues(alpha: 0.78),
+        );
+      }
+
+      // Node Pill
+      final pill = RRect.fromRectAndRadius(
+        Rect.fromCenter(center: pos, width: 108, height: 34),
+        const Radius.circular(8),
+      );
+      canvas.drawRRect(pill, Paint()..color = palette.surface);
+      canvas.drawRRect(
+        pill,
+        Paint()
+          ..color = isFastest ? palette.success : linkColor.withValues(alpha: 0.7)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = isFastest ? 1.6 : 1.1,
+      );
+      _drawLabel(
+        canvas,
+        h.name,
+        pos + const Offset(0, -5),
+        color: palette.textPrimary,
+        fontSize: 11,
+        weight: FontWeight.w700,
+      );
+      _drawLabel(
+        canvas,
+        hasErr
+            ? '离线'
+            : ms != null
+                ? '${ms}ms'
+                : '待探测',
+        pos + const Offset(0, 8),
+        color: hasErr
+            ? palette.danger
+            : isFastest
+                ? palette.success
+                : palette.textMuted,
+        fontSize: 9.5,
+        weight: FontWeight.w600,
+        mono: true,
+      );
+    }
+
+    // Local Endpoint
+    final localRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: leftCenter, width: 80, height: 42),
+      const Radius.circular(9),
+    );
+    canvas.drawRRect(localRect, Paint()..color = palette.accentSoft);
+    canvas.drawRRect(
+      localRect,
+      Paint()
+        ..color = palette.accent.withValues(alpha: 0.45)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+    _drawLabel(
+      canvas,
+      Platform.isMacOS ? '本机 Mac' : '本机',
+      leftCenter + const Offset(0, -5),
+      color: palette.accent,
+      fontSize: 11,
+      weight: FontWeight.w700,
+    );
+    _drawLabel(
+      canvas,
+      '起点',
+      leftCenter + const Offset(0, 9),
+      color: palette.textMuted,
+      fontSize: 9.5,
+    );
+
+    // Cloudflare Endpoint
+    final cfRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: rightCenter, width: 84, height: 42),
+      const Radius.circular(9),
+    );
+    canvas.drawRRect(cfRect, Paint()..color = palette.surface);
+    canvas.drawRRect(
+      cfRect,
+      Paint()
+        ..color = palette.borderStrong
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+    _drawLabel(
+      canvas,
+      'Cloudflare',
+      rightCenter + const Offset(0, -5),
+      color: palette.textPrimary,
+      fontSize: 10.5,
+      weight: FontWeight.w700,
+    );
+    _drawLabel(
+      canvas,
+      '全球出口',
+      rightCenter + const Offset(0, 9),
+      color: palette.textMuted,
+      fontSize: 9.5,
+    );
+  }
+
+  void _drawPolyline(Canvas canvas, List<Offset> pts, Paint paint) {
+    final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+    for (final pt in pts.skip(1)) {
+      path.lineTo(pt.dx, pt.dy);
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  List<Offset> _transitPolyline(Offset a, Offset b) {
+    final dy = b.dy - a.dy;
+    final dx = b.dx - a.dx;
+    if (dy.abs() < 2.0 || dx.abs() < 8.0) return [a, b];
+    final diag = math.min(dy.abs(), dx.abs() * 0.45);
+    final midX = (a.dx + b.dx) * 0.5;
+    final halfDiag = diag * 0.5 * (dx >= 0 ? 1 : -1);
+    return [
+      a,
+      Offset(midX - halfDiag, a.dy),
+      Offset(midX + halfDiag, b.dy),
+      b,
+    ];
+  }
+
+  Offset _samplePolyline(List<Offset> pts, double t) {
+    if (pts.length < 2) return pts.first;
+    final lens = <double>[];
+    var total = 0.0;
+    for (var i = 0; i < pts.length - 1; i++) {
+      final len = (pts[i + 1] - pts[i]).distance;
+      lens.add(len);
+      total += len;
+    }
+    if (total <= 0) return pts.first;
+    var target = t.clamp(0.0, 1.0) * total;
+    for (var i = 0; i < lens.length; i++) {
+      if (target <= lens[i] || i == lens.length - 1) {
+        final f = lens[i] > 0 ? (target / lens[i]).clamp(0.0, 1.0) : 0.0;
+        return Offset.lerp(pts[i], pts[i + 1], f)!;
+      }
+      target -= lens[i];
+    }
+    return pts.last;
+  }
+
+  void _drawLabel(
+    Canvas canvas,
+    String text,
+    Offset center, {
+    required Color color,
+    double fontSize = 11,
+    FontWeight weight = FontWeight.w500,
+    bool mono = false,
+  }) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          fontFamily: mono ? 'monospace' : null,
+          fontSize: fontSize,
+          fontWeight: weight,
+          color: color,
+        ),
+      ),
+      maxLines: 1,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: 98);
+    tp.paint(
+      canvas,
+      Offset(center.dx - tp.width / 2, center.dy - tp.height / 2),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _BentoTopologyPainter oldDelegate) => true;
+}
+
+/// Compact 3-Column Bento Host Card with crisp horizontal telemetry bars.
+class _BentoHostCard extends StatelessWidget {
+  const _BentoHostCard({
     required this.host,
     required this.metrics,
     required this.refreshing,
@@ -620,428 +1168,269 @@ class _HostBoardCard extends StatelessWidget {
 
   final VpsHost host;
   final AsyncValue<ServerMetrics>? metrics;
-
-  /// True while a newer reading is being fetched but the previous one is
-  /// still displayed.
   final bool refreshing;
   final VoidCallback onRefresh;
   final VoidCallback onOpenWorkspace;
   final VoidCallback onOpenTerminal;
   final VoidCallback onEditHost;
 
+  Color _barColor(double ratio, Color normal, AppColors p) {
+    if (ratio >= 0.85) return p.danger;
+    if (ratio >= 0.70) return p.warning;
+    return normal;
+  }
+
   String _formatMb(int mb) {
     if (mb >= 1024) return '${(mb / 1024).toStringAsFixed(1)}G';
     return '${mb}M';
   }
 
-  String _compactLoad(String loadAvg) {
-    final first = loadAvg.trim().split(RegExp(r'\s+')).firstOrNull;
-    return first == null || first.isEmpty ? loadAvg : '负载 $first';
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    final statusColor = metrics == null
-        ? p.textMuted
-        : metrics!.isLoading
-            ? p.warning
-            : metrics!.hasError
-                ? p.danger
-                : p.success;
+    final m = metrics?.value;
+    final hasError = metrics?.hasError == true;
+    final isLoading = refreshing || (metrics?.isLoading == true && m == null);
 
-    final latency = metrics?.value?.latencyMs;
-    final latencyColor = latency == null
-        ? p.textMuted
-        : latency < 120
-            ? p.success
-            : latency < 350
-                ? p.warning
-                : p.accent;
+    final statusColor = hasError
+        ? p.danger
+        : m != null
+            ? (m.latencyMs > 300 ? p.warning : p.success)
+            : p.textMuted;
 
     return _GlassCard(
-      borderRadius: 13,
-      accentTint: metrics?.hasError == true ? p.danger : p.accent,
+      padding: const EdgeInsets.all(15),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Header
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
-            child: Row(
-              children: [
-                // Themed Host Icon Tile with live corner status dot
-                SizedBox(
-                  width: 32,
-                  height: 32,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Container(
-                        width: 32,
-                        height: 32,
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [
-                              p.accent.withValues(alpha: 0.22),
-                              p.secondaryAccent.withValues(alpha: 0.16),
-                            ],
-                          ),
-                          borderRadius: BorderRadius.circular(9),
-                          border: Border.all(
-                            color: p.accent.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        child: Icon(p.icons.host, size: 16, color: p.accent),
-                      ),
-                      Positioned(
-                        right: -2,
-                        bottom: -2,
-                        child: Container(
-                          width: 9.5,
-                          height: 9.5,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: statusColor,
-                            border: Border.all(color: p.surface, width: 1.8),
-                            boxShadow: [
-                              BoxShadow(
-                                color: statusColor.withValues(alpha: 0.6),
-                                blurRadius: 4,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
+          // Header Row
+          Row(
+            children: [
+              Container(
+                width: 8.5,
+                height: 8.5,
+                decoration: BoxDecoration(
+                  color: statusColor,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: statusColor.withValues(alpha: 0.22),
+                      spreadRadius: 2.5,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  host.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2,
+                    color: p.textPrimary,
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              host.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w700,
-                                color: p.textPrimary,
-                              ),
-                            ),
+              ),
+              if (m != null)
+                Text(
+                  '${m.latencyMs}ms',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: m.latencyMs > 300 ? p.warning : p.success,
+                  ),
+                )
+              else if (hasError)
+                Text(
+                  '离线',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: p.danger,
+                  ),
+                ),
+              const SizedBox(width: 4),
+              SizedBox(
+                width: 24,
+                height: 24,
+                child: IconButton(
+                  tooltip: '刷新指标',
+                  onPressed: isLoading ? null : onRefresh,
+                  padding: EdgeInsets.zero,
+                  icon: isLoading
+                      ? SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            color: p.accent,
                           ),
-                          if (metrics?.value != null) ...[
-                            const SizedBox(width: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 1.5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: p.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(5),
-                                border: Border.all(
-                                  color: p.border.withValues(alpha: 0.5),
-                                ),
-                              ),
-                              child: Text(
-                                '${metrics!.value!.cpuCores}C · ${metrics!.value!.arch}',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w600,
-                                  color: p.textSecondary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        host.addressLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11,
+                        )
+                      : Icon(
+                          Icons.refresh,
+                          size: 14.5,
                           color: p.textMuted,
                         ),
-                      ),
-                    ],
-                  ),
                 ),
-                if (latency != null)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: latencyColor.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: latencyColor.withValues(alpha: 0.35),
-                      ),
-                    ),
-                    child: Text(
-                      '${latency}ms',
-                      style: TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: latencyColor,
-                      ),
-                    ),
-                  ),
-                IconButton(
-                  tooltip: '刷新节点',
-                  onPressed: onRefresh,
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(Icons.refresh, size: 16, color: p.textSecondary),
-                ),
-              ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            m != null
+                ? '${host.username}@${host.host} · ${m.cpuCores}C ${m.arch}'
+                : '${host.username}@${host.host}:${host.port}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 11,
+              color: p.textMuted,
             ),
           ),
-          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
+          const SizedBox(height: 12),
 
-          // Body
-          if (refreshing) const LinearProgressIndicator(minHeight: 2),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
-            child: metrics == null
-                ? Row(
+          if (m != null) ...[
+            _MetricProgressRow(
+              label: 'CPU',
+              valueText: '${(m.cpuPercent * 100).round()}%',
+              progress: m.cpuPercent,
+              color: _barColor(m.cpuPercent, p.accent, p),
+            ),
+            const SizedBox(height: 9),
+            _MetricProgressRow(
+              label: '内存',
+              valueText:
+                  '${_formatMb(m.memUsedMb)} / ${_formatMb(m.memTotalMb)} (${(m.memPercent * 100).round()}%)',
+              progress: m.memPercent,
+              color: _barColor(m.memPercent, p.secondaryAccent, p),
+            ),
+            const SizedBox(height: 9),
+            _MetricProgressRow(
+              label: '磁盘',
+              valueText:
+                  '${m.diskUsedLabel} / ${m.diskTotalLabel} (${(m.diskPercent * 100).round()}%)',
+              progress: m.diskPercent,
+              color: _barColor(m.diskPercent, p.success, p),
+            ),
+            const SizedBox(height: 11),
+            Text(
+              'Docker ${m.dockerRunning}/${m.dockerTotal} · TCP ${m.tcpEstablished} · ${m.uptime}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 10.5,
+                color: p.textMuted,
+              ),
+            ),
+          ] else if (hasError) ...[
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: p.danger.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.danger.withValues(alpha: 0.25)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'SSH 连接失败',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.danger,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${metrics?.error}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: p.textSecondary),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
                     children: [
-                      Text(
-                        '尚未采集该节点状态',
-                        style: TextStyle(fontSize: 12, color: p.textMuted),
-                      ),
-                      const Spacer(),
                       OutlinedButton(
-                        onPressed: onRefresh,
+                        onPressed: onEditHost,
                         style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(0, 28),
+                          minimumSize: const Size(0, 26),
+                          padding: const EdgeInsets.symmetric(horizontal: 9),
                         ),
-                        child: const Text('立即采集', style: TextStyle(fontSize: 12)),
+                        child: const Text('修改配置', style: TextStyle(fontSize: 11)),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton(
+                        onPressed: onRefresh,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 26),
+                          padding: const EdgeInsets.symmetric(horizontal: 9),
+                        ),
+                        child: const Text('重试', style: TextStyle(fontSize: 11)),
                       ),
                     ],
-                  )
-                : metrics!.when(
-                    loading: () => const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 24),
-                      child: LinearProgressIndicator(minHeight: 3),
-                    ),
-                    error: (e, _) => Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '采集失败：$e',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12, color: p.danger),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton(
-                          onPressed: onEditHost,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 27),
-                            padding:
-                                const EdgeInsets.symmetric(horizontal: 10),
-                          ),
-                          child: const Text(
-                            '修改配置',
-                            style: TextStyle(fontSize: 11.5),
-                          ),
-                        ),
-                      ],
-                    ),
-                    data: (m) => Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // 3 Radial Speedometer Gauges for CPU / Memory / Disk
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 11,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.surfaceSubtle.withValues(alpha: 0.65),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: p.border.withValues(alpha: 0.35),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _RadialMetricDial(
-                                  label: 'CPU',
-                                  progress: m.cpuPercent,
-                                  detail: _compactLoad(m.loadAvg),
-                                  accent: p.accent,
-                                ),
-                              ),
-                              Expanded(
-                                child: _RadialMetricDial(
-                                  label: '内存',
-                                  progress: m.memPercent,
-                                  detail:
-                                      '${_formatMb(m.memUsedMb)}/${_formatMb(m.memTotalMb)}',
-                                  accent: p.secondaryAccent,
-                                ),
-                              ),
-                              Expanded(
-                                child: _RadialMetricDial(
-                                  label: '磁盘',
-                                  progress: m.diskPercent,
-                                  detail:
-                                      '${m.diskUsedLabel}/${m.diskTotalLabel}',
-                                  accent: p.success,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 11),
-
-                        // Structured Telemetry Chips
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            _StatChip(
-                              icon: Icons.swap_vert_rounded,
-                              text:
-                                  '↓${ServerMetrics.formatBytes(m.rxBytes)} ↑${ServerMetrics.formatBytes(m.txBytes)}',
-                            ),
-                            _StatChip(
-                              icon: p.icons.tabDocker,
-                              text: 'Docker ${m.dockerRunning}/${m.dockerTotal}',
-                              accentColor: m.dockerRunning > 0
-                                  ? p.success
-                                  : null,
-                            ),
-                            _StatChip(
-                              icon: Icons.hub_outlined,
-                              text: 'TCP ${m.tcpEstablished}',
-                            ),
-                            _StatChip(
-                              icon: Icons.schedule_rounded,
-                              text: m.uptime,
-                            ),
-                          ],
-                        ),
-                        if (m.topProcesses.isNotEmpty) ...[
-                          const SizedBox(height: 9),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 5,
-                            children: [
-                              for (final proc in m.topProcesses.take(2))
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: p.consoleBg.withValues(alpha: 0.45),
-                                    borderRadius: BorderRadius.circular(5),
-                                    border: Border.all(
-                                      color: p.border.withValues(alpha: 0.25),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        width: 5,
-                                        height: 5,
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          color: p.accent,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      Flexible(
-                                        child: Text(
-                                          proc,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontFamily: 'monospace',
-                                            fontSize: 10.5,
-                                            color: p.textSecondary,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
                   ),
-          ),
-
-          // Footer actions
-          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Row(
-              children: [
-                if (metrics?.value != null)
-                  Expanded(
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.developer_board_rounded,
-                          size: 13,
-                          color: p.textMuted,
-                        ),
-                        const SizedBox(width: 5),
-                        Expanded(
-                          child: Text(
-                            metrics!.value!.osName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 11, color: p.textMuted),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                else
-                  const Spacer(),
-                OutlinedButton.icon(
-                  onPressed: onOpenTerminal,
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 9),
-                  ),
-                  icon: Icon(p.icons.terminal, size: 13),
-                  label: const Text('终端', style: TextStyle(fontSize: 11.5)),
-                ),
-                const SizedBox(width: 6),
-                FilledButton.icon(
-                  onPressed: onOpenWorkspace,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                  ),
-                  icon: const Icon(Icons.arrow_forward_rounded, size: 13.5),
-                  label: const Text('工作台', style: TextStyle(fontSize: 11.5)),
-                ),
-              ],
+                ],
+              ),
             ),
+          ] else ...[
+            Container(
+              height: 98,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: p.surfaceSubtle,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.border),
+              ),
+              child: TextButton.icon(
+                onPressed: onRefresh,
+                icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                label: const Text('点击探测节点指标', style: TextStyle(fontSize: 12)),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 12),
+          Divider(height: 1, color: p.border),
+          const SizedBox(height: 10),
+
+          // Footer Actions
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  m != null && m.osName.isNotEmpty ? m.osName : 'Linux VPS',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+              ),
+              const SizedBox(width: 6),
+              OutlinedButton(
+                onPressed: onOpenTerminal,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: const Text('终端', style: TextStyle(fontSize: 11.5)),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                onPressed: onOpenWorkspace,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                ),
+                child: const Text('工作台', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
           ),
         ],
       ),
@@ -1049,77 +1438,67 @@ class _HostBoardCard extends StatelessWidget {
   }
 }
 
-class _RadialMetricDial extends StatelessWidget {
-  const _RadialMetricDial({
+class _MetricProgressRow extends StatelessWidget {
+  const _MetricProgressRow({
     required this.label,
+    required this.valueText,
     required this.progress,
-    required this.detail,
-    required this.accent,
+    required this.color,
   });
 
   final String label;
+  final String valueText;
   final double progress;
-  final String detail;
-  final Color accent;
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    final clamped = progress.clamp(0.0, 1.0);
-    final dialColor = clamped > 0.85
-        ? p.danger
-        : clamped > 0.65
-            ? p.warning
-            : accent;
-
     return Column(
-      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: 76,
-          height: 64,
-          child: CustomPaint(
-            painter: _ArcGaugePainter(
-              progress: clamped,
-              color: dialColor,
-              trackColor: p.border.withValues(alpha: 0.35),
-              strokeWidth: 4.8,
-              fullCircle: false,
-            ),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.only(top: 5),
-                child: Text(
-                  '${(clamped * 100).toStringAsFixed(0)}%',
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: p.textPrimary,
-                  ),
-                ),
+        Row(
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: p.textSecondary,
               ),
             ),
-          ),
+            const Spacer(),
+            Text(
+              valueText,
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: p.textPrimary,
+              ),
+            ),
+          ],
         ),
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w600,
-            color: dialColor,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          detail,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontFamily: 'monospace',
-            fontSize: 10,
-            color: p.textMuted,
+        const SizedBox(height: 4),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(99),
+          child: SizedBox(
+            height: 6,
+            child: Stack(
+              children: [
+                Container(color: p.surfaceSubtle),
+                FractionallySizedBox(
+                  widthFactor: progress.clamp(0.03, 1.0),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: color,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -1127,104 +1506,158 @@ class _RadialMetricDial extends StatelessWidget {
   }
 }
 
-class _ArcGaugePainter extends CustomPainter {
-  _ArcGaugePainter({
-    required this.progress,
-    required this.color,
-    required this.trackColor,
-    required this.strokeWidth,
-    required this.fullCircle,
+/// Bottom 「触手速达」Dock: One-click pinned commands + active SSH tunnels.
+class _TentacleQuickDock extends StatelessWidget {
+  const _TentacleQuickDock({
+    required this.primaryHost,
+    required this.quickCommands,
+    required this.portForwards,
+    required this.tunnelStates,
+    required this.onRunCommand,
+    required this.onTapTunnel,
   });
 
-  final double progress;
-  final Color color;
-  final Color trackColor;
-  final double strokeWidth;
-  final bool fullCircle;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2 + (fullCircle ? 0 : 3));
-    final radius = math.min(size.width, size.height) / 2 - strokeWidth;
-    final rect = Rect.fromCircle(center: center, radius: radius);
-
-    final startAngle = fullCircle ? -math.pi / 2 : math.pi * 0.78;
-    final totalSweep = fullCircle ? math.pi * 2 : math.pi * 1.44;
-
-    final trackPaint = Paint()
-      ..color = trackColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round;
-    canvas.drawArc(rect, startAngle, totalSweep, false, trackPaint);
-
-    if (progress > 0.005) {
-      final sweep = totalSweep * progress.clamp(0.02, 1.0);
-      // Soft neon glow behind active arc
-      final glowPaint = Paint()
-        ..color = color.withValues(alpha: 0.32)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokeWidth + 3
-        ..strokeCap = StrokeCap.round
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4);
-      canvas.drawArc(rect, startAngle, sweep, false, glowPaint);
-
-      final fgPaint = Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokeWidth
-        ..strokeCap = StrokeCap.round;
-      canvas.drawArc(rect, startAngle, sweep, false, fgPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _ArcGaugePainter oldDelegate) =>
-      oldDelegate.progress != progress ||
-      oldDelegate.color != color ||
-      oldDelegate.trackColor != trackColor;
-}
-
-class _StatChip extends StatelessWidget {
-  const _StatChip({
-    required this.icon,
-    required this.text,
-    this.accentColor,
-  });
-
-  final IconData icon;
-  final String text;
-  final Color? accentColor;
+  final VpsHost primaryHost;
+  final List<QuickCommand> quickCommands;
+  final List<PortForwardRule> portForwards;
+  final Map<String, TunnelRuntimeState> tunnelStates;
+  final void Function(QuickCommand cmd) onRunCommand;
+  final void Function(PortForwardRule rule, bool running) onTapTunnel;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
-      decoration: BoxDecoration(
-        color: p.surfaceSubtle.withValues(alpha: 0.72),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(
-          color: accentColor != null
-              ? accentColor!.withValues(alpha: 0.35)
-              : p.border.withValues(alpha: 0.35),
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+    final activeTunnels = portForwards
+        .where((r) => tunnelStates[r.id]?.isRunning == true)
+        .toList();
+    final shownTunnels = activeTunnels.isNotEmpty
+        ? activeTunnels.take(3).toList()
+        : portForwards.take(3).toList();
+
+    return _GlassCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Icon(icon, size: 12, color: accentColor ?? p.textMuted),
-          const SizedBox(width: 4),
-          Text(
-            text,
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 10.5,
-              fontWeight: FontWeight.w500,
-              color: p.textSecondary,
+          if (quickCommands.isNotEmpty) ...[
+            Text(
+              '触手速达 (${primaryHost.name})',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: p.textMuted,
+              ),
             ),
-          ),
+            for (var i = 0; i < quickCommands.length; i++)
+              _DockActionPill(
+                icon: Icons.bolt_rounded,
+                label: quickCommands[i].title,
+                highlighted: i == 0,
+                onTap: () => onRunCommand(quickCommands[i]),
+              ),
+          ],
+          if (quickCommands.isNotEmpty && shownTunnels.isNotEmpty)
+            Container(width: 1, height: 18, color: p.border),
+          if (shownTunnels.isNotEmpty) ...[
+            Text(
+              activeTunnels.isNotEmpty ? '活跃隧道' : '快捷隧道',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: p.textMuted,
+              ),
+            ),
+            for (final rule in shownTunnels) ...[
+              Builder(
+                builder: (_) {
+                  final running = tunnelStates[rule.id]?.isRunning == true;
+                  final port =
+                      tunnelStates[rule.id]?.boundLocalPort ?? rule.localPort;
+                  return _DockActionPill(
+                    icon: running
+                        ? Icons.open_in_new_rounded
+                        : Icons.swap_horiz_rounded,
+                    label: '${rule.name} :$port',
+                    dotColor: running ? p.success : p.textMuted,
+                    mono: true,
+                    onTap: () => onTapTunnel(rule, running),
+                  );
+                },
+              ),
+            ],
+          ],
         ],
+      ),
+    );
+  }
+}
+
+class _DockActionPill extends StatelessWidget {
+  const _DockActionPill({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.highlighted = false,
+    this.dotColor,
+    this.mono = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool highlighted;
+  final Color? dotColor;
+  final bool mono;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: highlighted ? p.accentSoft : p.surfaceSubtle,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: highlighted ? p.accent.withValues(alpha: 0.35) : p.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (dotColor != null) ...[
+              Container(
+                width: 6.5,
+                height: 6.5,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+            ] else ...[
+              Icon(
+                icon,
+                size: 13.5,
+                color: highlighted ? p.accent : p.textSecondary,
+              ),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontFamily: mono ? 'monospace' : null,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: highlighted ? p.accent : p.textPrimary,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

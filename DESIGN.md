@@ -38,10 +38,11 @@ When a user selects a local custom wallpaper in Settings, each theme automatical
 
 ## 3. Layout & Structural Craft
 - **Full-Height Collapsible Sidebar (`228px`)**: Extends behind macOS traffic lights, featuring a top-right collapse toggle, Octo brand header + version pill, live per-host latency pills (`142ms`), and a 3-theme quick switcher strip above Settings.
-- **Octo Companion Banner**: Restrained status bar featuring the Octo icon with a live mood dot, concise status seal (`3/3 在线`), single-line health summary, and tabular ops stat pills (`一键执行`, `少敲命令`, `快照`).
-- **Unified Single-Row Hairline Telemetry Strip**: Consolidates online nodes, cluster memory, running Docker containers, and cumulative traffic into one calm 4-column card separated by `1px` vertical hairlines (gracefully wrapping to `2×2` on narrow widths).
-- **2-Column Host Telemetry Cards**: Spacious `76×64` radial arc gauges (percentage centered inside ring, label and exact detail below), structured telemetry chips, and clear action footers (`终端` / `进入工作台`).
-- **Live Mesh Topology & Arcade Speed Race**: Disciplined `45°/90°` transit-line topology geometry with live packet flow, paired with a toggleable interactive speed-race arcade mode.
+- **Bento Cockpit Hero Row (5:7 Split)**:
+  - **Left (Octo Cluster Health Card)**: Features the real Octo mascot icon with live status dot, bold tabular availability percentage, ops stats summary, and a 2×2 cluster telemetry grid (Memory, Running Docker, Outbound/Inbound Traffic).
+  - **Right (Embedded Live Mesh Topology Card)**: Live animated 45°/90° transit-line topology (`本机 Mac → VPS Nodes → Cloudflare`) right on the home screen; clicking any node jumps to its workbench, and the `全节点赛马` button launches the full interactive speed-race arena.
+- **3-Column Equal-Height Host Matrix**: Compact Bento host cards (`3` cols on desktop, `2` on medium, `1` on mobile) with clean horizontal CPU / Memory / Disk progress bars, exact tabular metrics, inline offline recovery actions, and `终端` / `工作台` footers.
+- **「触手速达」Quick Dock Bar**: Bottom horizontal action dock surfacing pinned one-click SSH commands and active/saved local SSH tunnels (click running tunnel to open directly in browser).
 
 ---
 

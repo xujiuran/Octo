@@ -516,6 +516,15 @@ class _HomeShellState extends ConsumerState<HomeShell>
                   context: context,
                   builder: (_) => const HostEditorDialog(),
                 ),
+                onRunQuickCommand: (h, cmd) {
+                  _onHostSelected(h);
+                  setState(() => _bottomConsoleOpen = true);
+                  _triggerCommand(h, cmd);
+                },
+                onOpenTunnels: (h) {
+                  _onHostSelected(h);
+                  setState(() => _workspaceTab = 3);
+                },
               )
             : Column(
       children: [
@@ -884,19 +893,16 @@ class _HomeShellState extends ConsumerState<HomeShell>
                                       ),
                                     )
                                 : null,
-                            onToggleConsole: !isUltraWide
-                                ? () => setState(
-                                      () => _bottomConsoleOpen =
-                                          !_bottomConsoleOpen,
-                                    )
-                                : null,
+                            onToggleConsole: () => setState(
+                              () => _bottomConsoleOpen = !_bottomConsoleOpen,
+                            ),
                             consoleOpen: _bottomConsoleOpen,
                           ),
                           Expanded(child: workspaceBody),
                         ],
                       ),
                     ),
-                    if (isUltraWide) ...[
+                    if (isUltraWide && _bottomConsoleOpen) ...[
                       VerticalDivider(width: 1, color: p.border),
                       const SizedBox(
                         width: 370,
