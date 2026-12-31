@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import ServiceManagement
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var statusItem: NSStatusItem?
@@ -62,6 +63,44 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
           )
         }
         result(nil)
+      } else if call.method == "setLaunchAtLogin",
+                let args = call.arguments as? [String: Any] {
+        let enabled = args["enabled"] as? Bool ?? false
+        if #available(macOS 13.0, *) {
+          let service = SMAppService.mainApp
+          do {
+            if enabled {
+              if service.status != .enabled {
+                try service.register()
+              }
+              let ok = (service.status == .enabled)
+              result([
+                "ok": ok,
+                "status": String(describing: service.status),
+              ])
+            } else {
+              if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+              }
+              result(["ok": true, "status": String(describing: service.status)])
+            }
+          } catch {
+            result([
+              "ok": false,
+              "error": error.localizedDescription,
+              "status": String(describing: service.status),
+            ])
+          }
+        } else {
+          result(["ok": false, "error": "requires_macos_13"])
+        }
+      } else if call.method == "getLaunchAtLoginStatus" {
+        if #available(macOS 13.0, *) {
+          let enabled = (SMAppService.mainApp.status == .enabled)
+          result(enabled)
+        } else {
+          result(false)
+        }
       } else {
         result(FlutterMethodNotImplemented)
       }

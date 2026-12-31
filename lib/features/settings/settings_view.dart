@@ -31,6 +31,24 @@ class SettingsView extends ConsumerStatefulWidget {
 class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _checkingUpdate = false;
 
+  @override
+  void initState() {
+    super.initState();
+    _syncLaunchAtLoginState();
+  }
+
+  Future<void> _syncLaunchAtLoginState() async {
+    if (!LaunchAtLoginService.isSupported) return;
+    final actual = await LaunchAtLoginService.isEnabled();
+    if (!mounted) return;
+    final current = ref.read(settingsProvider).value;
+    if (current != null && current.launchAtLogin != actual) {
+      await ref
+          .read(settingsProvider.notifier)
+          .updateSettings((s) => s.copyWith(launchAtLogin: actual));
+    }
+  }
+
   Future<void> _pickCustomBackground() async {
     final files = await FilePicker.pickFiles(
       dialogTitle: '选择自定义主题壁纸',
@@ -340,7 +358,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               _SettingsRow(
                 title: '开机自动启动',
                 subtitle: Platform.isMacOS
-                    ? '登录 macOS 时自动启动 Octo（写入 LaunchAgents）'
+                    ? '登录 macOS 时自动启动 Octo（优先写入系统登录项，兼容 LaunchAgents）'
                     : '登录 Windows 时自动启动 Octo',
                 trailing: SizedBox(
                   height: 28,

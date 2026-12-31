@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'launch_at_login_service.dart';
+
 class StatusBarHostSummary {
   const StatusBarHostSummary({
     required this.name,
@@ -35,6 +37,27 @@ class StatusBarBridge {
     _onOpenUpdateRequested = onOpenUpdateRequested;
     if (!Platform.isMacOS || _initialized) return;
     _initialized = true;
+
+    LaunchAtLoginService.nativeMacSetter = (enabled) async {
+      try {
+        final res = await _channel.invokeMapMethod<String, dynamic>(
+          'setLaunchAtLogin',
+          {'enabled': enabled},
+        );
+        return res?['ok'] == true;
+      } catch (_) {
+        return false;
+      }
+    };
+    LaunchAtLoginService.nativeMacStatusGetter = () async {
+      try {
+        return await _channel.invokeMethod<bool>('getLaunchAtLoginStatus') ??
+            false;
+      } catch (_) {
+        return false;
+      }
+    };
+
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'refreshAll') {
         _onRefreshRequested?.call();

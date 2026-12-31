@@ -298,12 +298,21 @@ PING:Google DNS||8.8.8.8||||100
         ),
         '/Applications/Octo.app',
       );
+      expect(
+        LaunchAtLoginService.resolveMacExecutablePath(
+          '/Applications/Octo.app/Contents/MacOS/Octo',
+        ),
+        '/Applications/Octo.app/Contents/MacOS/Octo',
+      );
       final plist = LaunchAtLoginService.buildLaunchAgentPlist(
         '/Applications/Octo.app',
       );
       expect(plist, contains('dev.vpspilot.vpsPilot'));
-      expect(plist, contains('/Applications/Octo.app'));
+      expect(plist, contains('/Applications/Octo.app/Contents/MacOS/Octo'));
       expect(plist, contains('<key>RunAtLoad</key>'));
+      expect(plist, contains('<key>LimitLoadToSessionType</key>'));
+      expect(plist, contains('<key>AbandonProcessGroup</key>'));
+      expect(plist, contains('<key>AssociatedBundleIdentifiers</key>'));
     });
   });
 }
